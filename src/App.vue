@@ -33,6 +33,8 @@ const selected = ref<AppInfo | null>(null)
 const selectedIcon = ref<string | null>(null)
 const activeTab = ref<'apps' | 'system' | 'all'>('apps')
 const uninstalling = ref(false)
+const sortBy  = ref<'name' | 'size'>('name')
+const sortDir = ref<'asc' | 'desc'>('asc')
 
 // Icon cache: undefined = not loaded, null = loaded but no icon, string = icon data URL
 const iconCache = reactive<Record<string, string | null>>({})
@@ -96,12 +98,32 @@ const tabApps = computed(() => {
 
 const filtered = computed(() => {
   const q = search.value.toLowerCase().trim()
-  if (!q) return tabApps.value
-  return tabApps.value.filter(a =>
-    a.name.toLowerCase().includes(q) ||
-    (a.publisher?.toLowerCase().includes(q) ?? false)
-  )
+  let list = q
+    ? tabApps.value.filter(a =>
+        a.name.toLowerCase().includes(q) ||
+        (a.publisher?.toLowerCase().includes(q) ?? false)
+      )
+    : tabApps.value
+  return [...list].sort((a, b) => {
+    if (sortBy.value === 'size') {
+      const sa = a.estimated_size_kb ?? 0
+      const sb = b.estimated_size_kb ?? 0
+      return sortDir.value === 'asc' ? sa - sb : sb - sa
+    }
+    const na = a.name.toLowerCase()
+    const nb = b.name.toLowerCase()
+    return sortDir.value === 'asc' ? na.localeCompare(nb) : nb.localeCompare(na)
+  })
 })
+
+function toggleSort(by: 'name' | 'size') {
+  if (sortBy.value === by) {
+    sortDir.value = sortDir.value === 'asc' ? 'desc' : 'asc'
+  } else {
+    sortBy.value = by
+    sortDir.value = by === 'size' ? 'desc' : 'asc'
+  }
+}
 
 // ── Actions ──────────────────────────────────────────────────────────────────
 async function loadApps() {
@@ -256,6 +278,15 @@ onMounted(loadApps)
       <!-- Sidebar -->
       <aside class="sidebar">
         <input v-model="search" class="search" placeholder="Search apps or publisher…" type="search" />
+
+        <div class="sort-bar">
+          <button :class="['sort-btn', { active: sortBy === 'name' }]" @click="toggleSort('name')">
+            Name <span v-if="sortBy === 'name'">{{ sortDir === 'asc' ? '↑' : '↓' }}</span>
+          </button>
+          <button :class="['sort-btn', { active: sortBy === 'size' }]" @click="toggleSort('size')">
+            Size <span v-if="sortBy === 'size'">{{ sortDir === 'asc' ? '↑' : '↓' }}</span>
+          </button>
+        </div>
 
         <div v-if="loading" class="state">Loading installed apps…</div>
         <div v-else-if="error" class="state err">{{ error }}</div>
@@ -527,6 +558,26 @@ body {
 }
 .search:focus { border-color: var(--accent2); }
 .search::placeholder { color: var(--text3); }
+
+.sort-bar {
+  display: flex;
+  gap: 2px;
+  padding: 0 8px 6px;
+  flex-shrink: 0;
+}
+.sort-btn {
+  flex: 1;
+  padding: 4px 0;
+  background: none;
+  border: 1px solid var(--border2);
+  border-radius: 4px;
+  color: var(--text3);
+  font-size: 11px;
+  cursor: pointer;
+  transition: background .15s, color .15s;
+}
+.sort-btn:hover  { background: var(--bg3); color: var(--text2); }
+.sort-btn.active { background: var(--bg3); color: var(--text); border-color: var(--accent2); }
 
 .state { padding: 16px; color: var(--text2); font-size: 12px; }
 .state.err { color: #e74c3c; }
