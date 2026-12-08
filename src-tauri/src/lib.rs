@@ -399,6 +399,35 @@ unsafe fn extract_icon_gdi(path: &str) -> Option<String> {
     Some(format!("data:image/png;base64,{}", b64_encode(&png_buf)))
 }
 
+// ─── Restart as administrator ─────────────────────────────────────────────────
+
+#[tauri::command]
+fn restart_as_admin(app: tauri::AppHandle) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use windows::core::HSTRING;
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
+
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let exe_str = exe.to_str().ok_or("Invalid exe path")?;
+        unsafe {
+            let _ = ShellExecuteW(
+                None,
+                &HSTRING::from("runas"),
+                &HSTRING::from(exe_str),
+                None,
+                None,
+                SW_SHOW,
+            );
+        }
+        app.exit(0);
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    Err("Not supported on this platform".into())
+}
+
 // ─── Tauri app bootstrap ──────────────────────────────────────────────────────
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -420,6 +449,7 @@ pub fn run() {
             run_uninstall,
             scan_leftovers,
             delete_leftover,
+            restart_as_admin,
         ])
         .run(tauri::generate_context!())
         .expect("error while building tauri application");
