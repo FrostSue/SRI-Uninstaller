@@ -39,6 +39,25 @@ const sortDir = ref<'asc' | 'desc'>('asc')
 // Icon cache: undefined = not loaded, null = loaded but no icon, string = icon data URL
 const iconCache = reactive<Record<string, string | null>>({})
 
+// Custom modal state
+const modal = ref<{
+  title: string
+  message: string
+  confirmLabel: string
+  danger: boolean
+  resolve: ((ok: boolean) => void) | null
+} | null>(null)
+
+function showConfirm(title: string, message: string, confirmLabel = 'OK', danger = false): Promise<boolean> {
+  return new Promise(resolve => {
+    modal.value = { title, message, confirmLabel, danger, resolve }
+  })
+}
+function modalAnswer(ok: boolean) {
+  modal.value?.resolve?.(ok)
+  modal.value = null
+}
+
 // Leftover scanner state
 const uninstalledApp = ref<AppInfo | null>(null)
 const leftovers = ref<LeftoverItem[]>([])
@@ -175,13 +194,21 @@ async function selectApp(app: AppInfo) {
 async function doUninstall(quiet: boolean) {
   if (!selected.value?.uninstall_string) return
   const app = selected.value
-  const label = quiet && app.quiet_uninstall_string ? 'silent ' : ''
+  const label = quiet && app.quiet_uninstall_string ? 'Silent uninstall' : 'Uninstall'
   const platformNote = app.category === 'Steam'
-    ? '\n\nSteam will open its own uninstall dialog.'
+    ? ' Steam will open its own uninstall dialog.'
     : app.category === 'Epic'
-    ? '\n\nEpic Games Launcher will open its own uninstall dialog.'
+    ? ' Epic Games Launcher will open its own uninstall dialog.'
     : ''
-  const ok = confirm(`Uninstall "${app.name}"?\n\nThis will run the ${label}uninstaller. The app window may appear.${platformNote}`)
+  const note = quiet && app.quiet_uninstall_string
+    ? 'The uninstaller will run silently in the background.'
+    : `The uninstaller window may appear.${platformNote}`
+  const ok = await showConfirm(
+    `${label} "${app.name}"?`,
+    note,
+    label,
+    true,
+  )
   if (!ok) return
   uninstalling.value = true
   try {
@@ -197,7 +224,7 @@ async function doUninstall(quiet: boolean) {
     leftoverState.value = 'idle'
     leftovers.value = []
   } catch (e) {
-    alert(`Uninstall failed: ${e}`)
+    await showConfirm('Uninstall Failed', String(e), 'OK', false)
   } finally {
     uninstalling.value = false
   }
@@ -442,6 +469,23 @@ onMounted(loadApps)
 
       </main>
     </div>
+
+    <!-- Custom confirm modal -->
+    <Teleport to="body">
+      <div v-if="modal" class="modal-overlay" @click.self="modalAnswer(false)">
+        <div class="modal-box">
+          <p class="modal-title">{{ modal.title }}</p>
+          <p class="modal-msg">{{ modal.message }}</p>
+          <div class="modal-actions">
+            <button class="modal-cancel" @click="modalAnswer(false)">Cancel</button>
+            <button
+              :class="['modal-confirm', modal.danger ? 'danger' : '']"
+              @click="modalAnswer(true)"
+            >{{ modal.confirmLabel }}</button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
   </div>
 </template>
 
@@ -817,4 +861,58 @@ body {
 .btn-silent:disabled { opacity: .4; cursor: not-allowed; }
 
 .no-uninstall { font-size: 12px; color: var(--text3); font-style: italic; }
+
+/* ── Custom modal ─────────────────────────────────────── */
+.modal-overlay {
+  position: fixed; inset: 0;
+  background: rgba(0,0,0,.55);
+  display: flex; align-items: center; justify-content: center;
+  z-index: 999;
+}
+.modal-box {
+  background: var(--bg2);
+  border: 1px solid var(--border2);
+  border-radius: 8px;
+  padding: 24px 28px 20px;
+  min-width: 320px;
+  max-width: 440px;
+  display: flex; flex-direction: column; gap: 12px;
+  box-shadow: 0 8px 32px rgba(0,0,0,.6);
+}
+.modal-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+}
+.modal-msg {
+  font-size: 13px;
+  color: var(--text2);
+  line-height: 1.5;
+}
+.modal-actions {
+  display: flex; gap: 8px; justify-content: flex-end;
+  margin-top: 4px;
+}
+.modal-cancel {
+  padding: 6px 16px;
+  background: var(--bg3);
+  color: var(--text2);
+  border: 1px solid var(--border2);
+  border-radius: 5px;
+  font-size: 13px;
+  cursor: pointer;
+}
+.modal-cancel:hover { background: var(--border2); color: var(--text); }
+.modal-confirm {
+  padding: 6px 16px;
+  background: var(--accent);
+  color: #fff;
+  border: none;
+  border-radius: 5px;
+  font-size: 13px;
+  cursor: pointer;
+}
+.modal-confirm:hover { background: var(--accent2); }
+.modal-confirm.danger { background: var(--red); }
+.modal-confirm.danger:hover { background: var(--red2); }
 </style>
