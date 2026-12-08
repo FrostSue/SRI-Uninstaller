@@ -96,80 +96,128 @@ fn scan_leftovers(
     install_location: Option<String>,
     publisher: Option<String>,
 ) -> Vec<LeftoverItem> {
-    let _ = app_name; // may use later
-    let mut results = Vec::new();
+    let mut results: Vec<LeftoverItem> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    let mut push = |item: LeftoverItem| {
+        if seen.insert(item.path.clone()) {
+            results.push(item);
+        }
+    };
+
+    let name_norm = normalize_key(&app_name);
+    let pub_norm = publisher.as_deref()
+        .map(|p| normalize_key(p.trim()))
+        .unwrap_or_default();
 
     #[cfg(windows)]
     {
-        // Uninstall registry keys
-        let uninstall_subkeys = [
-            format!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{}", app_id),
-            format!("SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{}", app_id),
+        use windows::Win32::System::Registry::*;
+
+        // ── 1. Known Uninstall entries ────────────────────────────────────────
+        let uninstall_checks: Vec<(&str, HKEY, String)> = vec![
+            ("HKLM", HKEY_LOCAL_MACHINE,
+             format!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{}", app_id)),
+            ("HKLM", HKEY_LOCAL_MACHINE,
+             format!("SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{}", app_id)),
+            ("HKCU", HKEY_CURRENT_USER,
+             format!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{}", app_id)),
         ];
-        for subkey in &uninstall_subkeys {
-            if reg_key_exists(windows::Win32::System::Registry::HKEY_LOCAL_MACHINE, subkey) {
-                results.push(LeftoverItem {
+        for (label, root, subkey) in &uninstall_checks {
+            if reg_key_exists(*root, subkey) {
+                push(LeftoverItem {
                     kind: "registry".into(),
-                    path: format!("HKEY_LOCAL_MACHINE\\{}", subkey),
-                    reg_root: "HKLM".into(),
+                    path: format!("HKEY_{}\\{}", label, subkey),
+                    reg_root: label.to_string(),
                     reg_subkey: subkey.clone(),
                     description: "Uninstall registry entry".into(),
                 });
             }
         }
-        let hkcu_subkey = format!(
-            "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{}",
-            app_id
-        );
-        if reg_key_exists(windows::Win32::System::Registry::HKEY_CURRENT_USER, &hkcu_subkey) {
-            results.push(LeftoverItem {
-                kind: "registry".into(),
-                path: format!("HKEY_CURRENT_USER\\{}", hkcu_subkey),
-                reg_root: "HKCU".into(),
-                reg_subkey: hkcu_subkey,
-                description: "Uninstall registry entry (current user)".into(),
-            });
+
+        // ── 2. Enumerate SOFTWARE keys — match by name or publisher ───────────
+        let sw_roots: &[(&str, HKEY, &[&str])] = &[
+            ("HKLM", HKEY_LOCAL_MACHINE, &["SOFTWARE", "SOFTWARE\\WOW6432Node"]),
+            ("HKCU", HKEY_CURRENT_USER,  &["SOFTWARE"]),
+        ];
+        for (label, root, bases) in sw_roots {
+            for base in *bases {
+                for key_name in reg_enum_subkeys(*root, base) {
+                    let kn = normalize_key(&key_name);
+                    if kn.len() < 3 { continue; }
+                    let matches = (name_norm.len() >= 3 && (kn == name_norm
+                            || kn.starts_with(&name_norm)
+                            || name_norm.starts_with(&kn)))
+                        || (!pub_norm.is_empty() && pub_norm.len() >= 3 && (kn == pub_norm
+                            || kn.starts_with(&pub_norm)
+                            || pub_norm.starts_with(&kn)));
+                    if matches {
+                        let subkey = format!("{}\\{}", base, key_name);
+                        push(LeftoverItem {
+                            kind: "registry".into(),
+                            path: format!("HKEY_{}\\{}", label, subkey),
+                            reg_root: label.to_string(),
+                            reg_subkey: subkey,
+                            description: format!("Application registry key: {}", key_name),
+                        });
+                    }
+                }
+            }
         }
 
-        // Publisher SOFTWARE key — skip major system publishers to avoid showing dangerous paths
-        if let Some(pub_name) = &publisher {
-            let clean: String = pub_name.chars().filter(|c| !c.is_control()).collect();
-            let clean = clean.trim();
-            let cl = clean.to_lowercase();
-            let is_system_vendor = cl.contains("microsoft") || cl.contains("apple")
-                || cl.contains("google") || cl.contains("oracle")
-                || cl.contains("intel") || cl.contains("amd")
-                || cl.contains("nvidia") || cl.contains("realtek");
-            if !clean.is_empty() && clean.len() < 100 && !is_system_vendor {
-                let pub_subkey = format!("SOFTWARE\\{}", clean);
-                for (root_label, root_hkey) in &[
-                    ("HKLM", windows::Win32::System::Registry::HKEY_LOCAL_MACHINE),
-                    ("HKCU", windows::Win32::System::Registry::HKEY_CURRENT_USER),
-                ] {
-                    if reg_key_exists(*root_hkey, &pub_subkey) {
-                        results.push(LeftoverItem {
+        // ── 3. Run / startup keys ─────────────────────────────────────────────
+        let run_paths: &[(&str, HKEY, &str)] = &[
+            ("HKLM", HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run"),
+            ("HKLM", HKEY_LOCAL_MACHINE, "SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Run"),
+            ("HKCU", HKEY_CURRENT_USER,  "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run"),
+        ];
+        for (label, root, path) in run_paths {
+            if let Some(vals) = reg_read_value_names(*root, path) {
+                for val_name in vals {
+                    let vn = normalize_key(&val_name);
+                    if name_norm.len() >= 3 && (vn.contains(&name_norm) || name_norm.contains(&vn)) {
+                        push(LeftoverItem {
                             kind: "registry".into(),
-                            path: format!("HKEY_{}\\{}", root_label, pub_subkey),
-                            reg_root: root_label.to_string(),
-                            reg_subkey: pub_subkey.clone(),
-                            description: format!("Publisher registry key: {}", clean),
+                            path: format!("HKEY_{}\\{}\\{}", label, path, val_name),
+                            reg_root: label.to_string(),
+                            reg_subkey: path.to_string(),
+                            description: format!("Startup registry value: {}", val_name),
                         });
-                        break;
                     }
                 }
             }
         }
     }
 
-    // Check if install directory still exists
+    // ── 4. Common filesystem locations ────────────────────────────────────────
+    let dir_name = safe_dirname(&app_name);
+    let env_dirs = [
+        ("APPDATA",      "Application data (Roaming)"),
+        ("LOCALAPPDATA", "Application data (Local)"),
+        ("PROGRAMDATA",  "Application data (ProgramData)"),
+    ];
+    for (env, desc) in &env_dirs {
+        if let Ok(base) = std::env::var(env) {
+            let full = format!("{}\\{}", base, dir_name);
+            if !full.is_empty() && std::path::Path::new(&full).exists() {
+                push(LeftoverItem {
+                    kind: "folder".into(),
+                    path: full,
+                    reg_root: String::new(),
+                    reg_subkey: String::new(),
+                    description: desc.to_string(),
+                });
+            }
+        }
+    }
+
+    // ── 5. Install folder ─────────────────────────────────────────────────────
     if let Some(loc) = &install_location {
         let loc = loc.trim();
-        let loc_lower = loc.to_lowercase();
-        let is_sys_dir = loc_lower.contains("\\windows\\")
-            || loc_lower.contains("\\system32")
-            || loc_lower == "c:\\windows";
-        if !loc.is_empty() && !is_sys_dir && std::path::Path::new(loc).exists() {
-            results.push(LeftoverItem {
+        let ll = loc.to_lowercase();
+        let is_sys = ll.contains("\\windows\\") || ll.contains("\\system32") || ll == "c:\\windows";
+        if !loc.is_empty() && !is_sys && std::path::Path::new(loc).exists() {
+            push(LeftoverItem {
                 kind: "folder".into(),
                 path: loc.to_string(),
                 reg_root: String::new(),
@@ -270,6 +318,76 @@ fn shell_open_url(url: &str) -> Result<(), String> {
         ShellExecuteW(None, PCWSTR(verb.as_ptr()), PCWSTR(url_wide.as_ptr()), None, None, SW_SHOW);
     }
     Ok(())
+}
+
+/// Enumerates immediate child key names under a registry path.
+#[cfg(windows)]
+fn reg_enum_subkeys(root: windows::Win32::System::Registry::HKEY, path: &str) -> Vec<String> {
+    use windows::Win32::System::Registry::*;
+    use windows::core::{PCWSTR, PWSTR};
+
+    let path_wide: Vec<u16> = path.encode_utf16().chain([0u16]).collect();
+    let mut hkey = HKEY::default();
+    let ok = unsafe {
+        RegOpenKeyExW(root, PCWSTR(path_wide.as_ptr()), Some(0), KEY_READ, &mut hkey).is_ok()
+    };
+    if !ok { return vec![]; }
+
+    let mut names = Vec::new();
+    let mut index = 0u32;
+    loop {
+        let mut buf = vec![0u16; 512];
+        let mut len = buf.len() as u32;
+        let rc = unsafe {
+            RegEnumKeyExW(hkey, index, Some(PWSTR(buf.as_mut_ptr())), &mut len, None, None, None, None)
+        };
+        if rc.0 != 0 { break; }
+        names.push(String::from_utf16_lossy(&buf[..len as usize]).to_string());
+        index += 1;
+    }
+    unsafe { let _ = RegCloseKey(hkey); }
+    names
+}
+
+fn normalize_key(s: &str) -> String {
+    s.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
+/// Enumerates value names (not data) under a registry key.
+#[cfg(windows)]
+fn reg_read_value_names(root: windows::Win32::System::Registry::HKEY, path: &str) -> Option<Vec<String>> {
+    use windows::Win32::System::Registry::*;
+    use windows::core::{PCWSTR, PWSTR};
+
+    let path_wide: Vec<u16> = path.encode_utf16().chain([0u16]).collect();
+    let mut hkey = HKEY::default();
+    let ok = unsafe {
+        RegOpenKeyExW(root, PCWSTR(path_wide.as_ptr()), Some(0), KEY_READ, &mut hkey).is_ok()
+    };
+    if !ok { return None; }
+
+    let mut names = Vec::new();
+    let mut index = 0u32;
+    loop {
+        let mut buf = vec![0u16; 512];
+        let mut len = buf.len() as u32;
+        let rc = unsafe {
+            RegEnumValueW(hkey, index, Some(PWSTR(buf.as_mut_ptr())), &mut len, None, None, None, None)
+        };
+        if rc.0 != 0 { break; }
+        names.push(String::from_utf16_lossy(&buf[..len as usize]).to_string());
+        index += 1;
+    }
+    unsafe { let _ = RegCloseKey(hkey); }
+    Some(names)
+}
+
+fn safe_dirname(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.' | '(' | ')'))
+        .collect::<String>()
+        .trim()
+        .to_string()
 }
 
 /// Returns true if the given subkey exists under the specified registry root.
