@@ -37,7 +37,7 @@ fn categorize(name: &str, publisher: &Option<String>, uninstall: &Option<String>
     let pl = publisher.as_deref().unwrap_or("").to_lowercase();
     let ul = uninstall.as_deref().unwrap_or("").to_lowercase();
 
-    // Steam — uninstall string references steam
+    // Steam
     if ul.contains("steam://uninstall") || (ul.contains("steam") && ul.contains("uninstall")) {
         return AppCategory::Steam;
     }
@@ -47,16 +47,74 @@ fn categorize(name: &str, publisher: &Option<String>, uninstall: &Option<String>
         return AppCategory::Epic;
     }
 
-    // Windows system components — by name patterns
+    // Windows update KB articles
+    if nl.starts_with("update for windows")
+        || nl.starts_with("security update")
+        || nl.starts_with("hotfix for")
+        || nl.starts_with("cumulative update")
+        || nl.starts_with("definition update")
+        || nl.starts_with("service pack for")
+    {
+        return AppCategory::System;
+    }
+
+    // System components by name
     let sys_name: &[&str] = &[
+        // Windows SDK / Runtime / WinRT
         "windows sdk", "windows app sdk", "windows kits",
-        "microsoft visual c++", "visual c++ ", "vc_redist",
-        "microsoft .net", ".net framework", ".net runtime", ".net desktop",
-        "asp.net", "winrt", "windows runtime",
-        "directx", "directx for windows",
-        "microsoft windows", "windows defender",
-        "windows driver kit", "wdk supplement",
-        "universal crt",
+        "winrt", "windows runtime", "universal crt",
+        // .NET
+        "microsoft .net", ".net framework", ".net runtime", ".net desktop runtime",
+        ".net core runtime", "asp.net core", "dotnet runtime",
+        // Visual C++
+        "microsoft visual c++", "visual c++ ", "vc_redist", "c++ redistributable", "vcredist",
+        // DirectX
+        "directx", "direct3d",
+        // Windows Security / Defender
+        "windows defender", "microsoft security", "windows malicious software",
+        // Core Windows
+        "microsoft windows", "windows driver kit",
+        // XML / SQL / DB
+        "microsoft xml", "msxml",
+        "microsoft report viewer",
+        "microsoft sql server", "sql server native",
+        "microsoft access database engine",
+        "microsoft oledb", "microsoft odbc",
+        // Visual Studio build artifacts
+        "visual studio build tools", "windows performance toolkit",
+        // Realtek
+        "realtek high definition audio", "realtek ethernet",
+        "realtek card reader", "realtek hd audio", "realtek pcie",
+        // Intel system components
+        "intel(r) management engine", "intel management engine",
+        "intel(r) trusted execution", "intel trusted execution",
+        "intel(r) dynamic platform", "intel dynamic platform",
+        "intel serial io", "intel(r) serial io",
+        "intel(r) processor diagnostics",
+        "intel(r) chipset device", "intel chipset device",
+        "intel(r) rapid storage", "intel rapid storage",
+        "intel(r) optane", "intel optane",
+        "intel(r) wireless bluetooth", "intel wireless bluetooth",
+        "intel(r) wi-fi driver", "intel wi-fi driver",
+        "intel(r) ethernet connection",
+        // AMD system components (not user-facing Adrenalin)
+        "amd chipset driver", "amd psp driver", "amd pci driver",
+        // NVIDIA system components (not GeForce Experience / Control Panel)
+        "nvidia physx system", "nvidia hd audio driver",
+        "nvidia usb-c driver", "nvidia frameview",
+        // OEM system tools
+        "hp support assistant", "hp sure sense",
+        "dell supportassist", "dell update", "dell command update",
+        "lenovo system update", "lenovo vantage service",
+        "asus armoury crate service",
+        "acer care center", "acer quick access",
+        // Apple / misc system services
+        "apple mobile device support",
+        "apple software update",
+        "bonjour",
+        "python launcher",
+        "microsoft application error reporting",
+        "windows live",
     ];
     for pat in sys_name {
         if nl.contains(pat) {
@@ -64,30 +122,12 @@ fn categorize(name: &str, publisher: &Option<String>, uninstall: &Option<String>
         }
     }
 
-    // Windows update KB articles
-    if nl.starts_with("update for windows")
-        || nl.starts_with("security update")
-        || nl.starts_with("hotfix")
-        || nl.starts_with("cumulative update")
-        || nl.starts_with("definition update")
-    {
-        return AppCategory::System;
-    }
-
-    // Microsoft publisher + system keywords
+    // Microsoft publisher + system-sounding name
     if pl.contains("microsoft") {
         let ms_sys: &[&str] = &[
-            "redistributable",
-            " runtime",
-            " sdk ",
-            " tools",
-            " pack",
-            "framework",
-            "component",
-            "driver",
-            "update",
-            "policy",
-            "service pack",
+            "redistributable", " runtime", " sdk ", " tools", " pack",
+            "framework", "component", "driver", "update", "policy",
+            "service pack", " api ", "module",
         ];
         for pat in ms_sys {
             if nl.contains(pat) {
