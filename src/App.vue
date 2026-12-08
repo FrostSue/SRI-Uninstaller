@@ -1,5 +1,5 @@
 ﻿<script setup lang="ts">
-import { ref, onMounted, computed } from 'vue'
+import { ref, onMounted, computed, reactive } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 
 interface AppInfo {
@@ -17,15 +17,49 @@ interface AppInfo {
   icon_path: string | null
 }
 
+interface LeftoverItem {
+  kind: string
+  path: string
+  reg_root: string
+  reg_subkey: string
+  description: string
+}
+
 const apps = ref<AppInfo[]>([])
 const loading = ref(false)
 const error = ref<string | null>(null)
 const search = ref('')
 const selected = ref<AppInfo | null>(null)
 const selectedIcon = ref<string | null>(null)
-const activeTab = ref<'apps' | 'system' | 'steam' | 'epic' | 'all'>('apps')
+const activeTab = ref<'apps' | 'system' | 'all'>('apps')
 const uninstalling = ref(false)
 
+// Icon cache: undefined = not loaded, null = loaded but no icon, string = icon data URL
+const iconCache = reactive<Record<string, string | null>>({})
+
+// Leftover scanner state
+const uninstalledApp = ref<AppInfo | null>(null)
+const leftovers = ref<LeftoverItem[]>([])
+const leftoverState = ref<'idle' | 'scanning' | 'done'>('idle')
+const deletingPaths = ref<string[]>([])
+
+// ── Lazy-load icon directive ─────────────────────────────────────────────────
+const vVisible = {
+  mounted(el: any, binding: any) {
+    el._iconObs = new IntersectionObserver(([entry]: IntersectionObserverEntry[]) => {
+      if (entry.isIntersecting) {
+        binding.value()
+        el._iconObs?.disconnect()
+      }
+    })
+    el._iconObs.observe(el)
+  },
+  unmounted(el: any) {
+    el._iconObs?.disconnect()
+  },
+}
+
+// ── Helpers ──────────────────────────────────────────────────────────────────
 const BADGE_COLORS = [
   '#3b6ea5', '#5a7a3a', '#7a3a5a', '#3a7a7a',
   '#7a5a3a', '#5a3a7a', '#3a5a3a', '#7a3a3a',
@@ -47,28 +81,17 @@ function sourceLabel(s: AppInfo['source']): string {
   return 'Current User'
 }
 
-function categoryLabel(c: AppInfo['category']): string {
-  if (c === 'System') return 'System Component'
-  if (c === 'Steam') return 'Steam'
-  if (c === 'Epic') return 'Epic Games'
-  return ''
-}
-
+// ── Computed ─────────────────────────────────────────────────────────────────
 const counts = computed(() => ({
-  apps:   apps.value.filter(a => a.category === 'Regular').length,
+  apps:   apps.value.filter(a => a.category !== 'System').length,
   system: apps.value.filter(a => a.category === 'System').length,
-  steam:  apps.value.filter(a => a.category === 'Steam').length,
-  epic:   apps.value.filter(a => a.category === 'Epic').length,
   all:    apps.value.length,
 }))
 
 const tabApps = computed(() => {
-  if (activeTab.value === 'all') return apps.value
-  if (activeTab.value === 'apps') return apps.value.filter(a => a.category === 'Regular')
+  if (activeTab.value === 'all')    return apps.value
   if (activeTab.value === 'system') return apps.value.filter(a => a.category === 'System')
-  if (activeTab.value === 'steam') return apps.value.filter(a => a.category === 'Steam')
-  if (activeTab.value === 'epic') return apps.value.filter(a => a.category === 'Epic')
-  return apps.value
+  return apps.value.filter(a => a.category !== 'System')
 })
 
 const filtered = computed(() => {
@@ -80,11 +103,16 @@ const filtered = computed(() => {
   )
 })
 
+// ── Actions ──────────────────────────────────────────────────────────────────
 async function loadApps() {
   loading.value = true
   error.value = null
   selected.value = null
   selectedIcon.value = null
+  uninstalledApp.value = null
+  leftovers.value = []
+  leftoverState.value = 'idle'
+  Object.keys(iconCache).forEach(k => delete iconCache[k])
   try {
     apps.value = await invoke<AppInfo[]>('get_installed_apps')
   } catch (e) {
@@ -94,15 +122,31 @@ async function loadApps() {
   }
 }
 
+async function maybeLoadIcon(app: AppInfo) {
+  if (app.id in iconCache) return
+  iconCache[app.id] = null
+  if (!app.icon_path) return
+  try {
+    const icon = await invoke<string | null>('get_icon_data', { iconPath: app.icon_path })
+    iconCache[app.id] = icon
+    if (selected.value?.id === app.id) selectedIcon.value = icon
+  } catch { /* keep null */ }
+}
+
 async function selectApp(app: AppInfo) {
   selected.value = app
+  if (app.id in iconCache) {
+    selectedIcon.value = iconCache[app.id]
+    return
+  }
   selectedIcon.value = null
-  if (app.icon_path) {
-    try {
-      selectedIcon.value = await invoke<string | null>('get_icon_data', { iconPath: app.icon_path })
-    } catch {
-      selectedIcon.value = null
-    }
+  if (!app.icon_path) { iconCache[app.id] = null; return }
+  try {
+    const icon = await invoke<string | null>('get_icon_data', { iconPath: app.icon_path })
+    iconCache[app.id] = icon
+    if (selected.value?.id === app.id) selectedIcon.value = icon
+  } catch {
+    iconCache[app.id] = null
   }
 }
 
@@ -110,7 +154,12 @@ async function doUninstall(quiet: boolean) {
   if (!selected.value?.uninstall_string) return
   const app = selected.value
   const label = quiet && app.quiet_uninstall_string ? 'silent ' : ''
-  const ok = confirm(`Uninstall "${app.name}"?\n\nThis will run the ${label}uninstaller. The app window may appear. Leftovers can be scanned afterwards.`)
+  const platformNote = app.category === 'Steam'
+    ? '\n\nSteam will open its own uninstall dialog.'
+    : app.category === 'Epic'
+    ? '\n\nEpic Games Launcher will open its own uninstall dialog.'
+    : ''
+  const ok = confirm(`Uninstall "${app.name}"?\n\nThis will run the ${label}uninstaller. The app window may appear.${platformNote}`)
   if (!ok) return
   uninstalling.value = true
   try {
@@ -119,11 +168,54 @@ async function doUninstall(quiet: boolean) {
       quietUninstallString: app.quiet_uninstall_string,
       useQuiet: quiet,
     })
+    uninstalledApp.value = { ...app }
+    apps.value = apps.value.filter(a => a.id !== app.id)
+    selected.value = null
+    selectedIcon.value = null
+    leftoverState.value = 'idle'
+    leftovers.value = []
   } catch (e) {
     alert(`Uninstall failed: ${e}`)
   } finally {
     uninstalling.value = false
   }
+}
+
+async function scanLeftovers() {
+  if (!uninstalledApp.value) return
+  leftoverState.value = 'scanning'
+  try {
+    leftovers.value = await invoke<LeftoverItem[]>('scan_leftovers', {
+      appId: uninstalledApp.value.id,
+      appName: uninstalledApp.value.name,
+      installLocation: uninstalledApp.value.install_location,
+      publisher: uninstalledApp.value.publisher,
+    })
+  } catch (e) { console.error(e) }
+  leftoverState.value = 'done'
+}
+
+async function deleteLeftover(item: LeftoverItem) {
+  deletingPaths.value = [...deletingPaths.value, item.path]
+  try {
+    await invoke('delete_leftover', {
+      kind: item.kind,
+      regRoot: item.reg_root,
+      regSubkey: item.reg_subkey,
+      path: item.path,
+    })
+    leftovers.value = leftovers.value.filter(l => l.path !== item.path)
+  } catch (e) {
+    alert(`Failed to delete:\n${e}`)
+  } finally {
+    deletingPaths.value = deletingPaths.value.filter(p => p !== item.path)
+  }
+}
+
+function dismissLeftover() {
+  uninstalledApp.value = null
+  leftovers.value = []
+  leftoverState.value = 'idle'
 }
 
 onMounted(loadApps)
@@ -140,8 +232,6 @@ onMounted(loadApps)
           v-for="tab in ([
             { key: 'apps',   label: 'Apps',   cnt: counts.apps },
             { key: 'system', label: 'System', cnt: counts.system },
-            { key: 'steam',  label: 'Steam',  cnt: counts.steam },
-            { key: 'epic',   label: 'Epic',   cnt: counts.epic },
             { key: 'all',    label: 'All',    cnt: counts.all },
           ] as const)"
           :key="tab.key"
@@ -175,14 +265,21 @@ onMounted(loadApps)
           <li
             v-for="app in filtered"
             :key="app.id"
+            v-visible="() => maybeLoadIcon(app)"
             :class="['item', { active: selected?.id === app.id }]"
             @click="selectApp(app)"
           >
-            <span
-              class="badge"
-              :style="{ background: badgeColor(app.name) }"
-            >{{ app.name[0].toUpperCase() }}</span>
+            <!-- Icon or letter badge -->
+            <span class="icon-wrap">
+              <img v-if="iconCache[app.id]" :src="iconCache[app.id]!" class="list-icon" alt="" />
+              <span v-else class="badge" :style="{ background: badgeColor(app.name) }">
+                {{ app.name[0]?.toUpperCase() }}
+              </span>
+            </span>
             <span class="item-name">{{ app.name }}</span>
+            <!-- Platform badge -->
+            <span v-if="app.category === 'Steam'" class="plat steam" title="Steam">S</span>
+            <span v-else-if="app.category === 'Epic'" class="plat epic" title="Epic Games">E</span>
             <span class="item-size">{{ formatSize(app.estimated_size_kb) }}</span>
           </li>
         </ul>
@@ -190,32 +287,67 @@ onMounted(loadApps)
 
       <!-- Detail -->
       <main class="detail">
-        <div v-if="!selected" class="empty">
-          <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="#333" stroke-width="1.2">
+
+        <!-- Leftover panel (shown after uninstall) -->
+        <div v-if="uninstalledApp" class="lo-panel">
+          <div class="lo-header">
+            <span class="lo-ok">✓ Uninstalled: <strong>{{ uninstalledApp.name }}</strong></span>
+            <div class="lo-actions">
+              <button v-if="leftoverState === 'idle'" @click="scanLeftovers" class="btn-scan">
+                Scan for leftovers
+              </button>
+              <span v-else-if="leftoverState === 'scanning'" class="lo-status">Scanning…</span>
+              <span v-else-if="leftoverState === 'done' && leftovers.length === 0" class="lo-status lo-clean">
+                ✓ No leftovers found
+              </span>
+            </div>
+            <button @click="dismissLeftover" class="btn-dismiss" title="Dismiss">×</button>
+          </div>
+
+          <ul v-if="leftoverState === 'done' && leftovers.length > 0" class="lo-list">
+            <li v-for="item in leftovers" :key="item.path" class="lo-item">
+              <span class="lo-kind" :class="item.kind">{{ item.kind }}</span>
+              <div class="lo-info">
+                <span class="lo-desc">{{ item.description }}</span>
+                <span class="lo-path">{{ item.path }}</span>
+              </div>
+              <button
+                class="btn-lo-del"
+                :disabled="deletingPaths.includes(item.path)"
+                @click="deleteLeftover(item)"
+              >{{ deletingPaths.includes(item.path) ? '…' : 'Delete' }}</button>
+            </li>
+          </ul>
+        </div>
+
+        <!-- Empty state -->
+        <div v-if="!selected" class="empty" :class="{ shifted: !!uninstalledApp }">
+          <svg v-if="!uninstalledApp" width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="#333" stroke-width="1.2">
             <rect x="3" y="3" width="18" height="18" rx="2"/>
             <path d="M9 9h6M9 12h6M9 15h4"/>
           </svg>
-          <p>Select an app to see details</p>
+          <p v-if="!uninstalledApp">Select an app to see details</p>
         </div>
 
-        <div v-else class="card">
-          <!-- App header -->
+        <!-- App card -->
+        <div v-if="selected" class="card" :class="{ 'with-banner': !!uninstalledApp }">
           <div class="card-header">
             <div class="app-icon-wrap">
               <img v-if="selectedIcon" :src="selectedIcon" class="app-icon" alt="" />
               <span v-else class="app-icon-badge" :style="{ background: badgeColor(selected.name) }">
-                {{ selected.name[0].toUpperCase() }}
+                {{ selected.name[0]?.toUpperCase() }}
               </span>
             </div>
             <div class="card-title-block">
               <h2>{{ selected.name }}</h2>
-              <span v-if="categoryLabel(selected.category)" class="cat-badge" :class="selected.category.toLowerCase()">
-                {{ categoryLabel(selected.category) }}
-              </span>
+              <div class="title-badges">
+                <span v-if="selected.category === 'System'" class="cat-badge system">System Component</span>
+                <span v-else-if="selected.category === 'Steam'" class="cat-badge steam">Steam</span>
+                <span v-else-if="selected.category === 'Epic'" class="cat-badge epic">Epic Games</span>
+              </div>
             </div>
           </div>
 
-          <!-- Info table -->
           <table class="info-table">
             <tbody>
               <tr v-if="selected.version">
@@ -249,35 +381,26 @@ onMounted(loadApps)
             </tbody>
           </table>
 
-          <!-- Actions -->
           <div class="actions">
-            <template v-if="selected.category === 'Steam'">
-              <p class="platform-note">
-                Steam app — will open Steam's own uninstall dialog.
-              </p>
-            </template>
-            <template v-else-if="selected.category === 'Epic'">
-              <p class="platform-note">
-                Epic Games app — will open the Epic Games Launcher uninstaller.
-              </p>
-            </template>
+            <p v-if="selected.category === 'Steam'" class="platform-note">
+              Steam app — will open Steam's own uninstall dialog.
+            </p>
+            <p v-else-if="selected.category === 'Epic'" class="platform-note">
+              Epic Games app — will open the Epic Games Launcher uninstaller.
+            </p>
 
             <div class="btn-row">
               <button
                 class="btn-uninstall"
                 :disabled="!selected.uninstall_string || uninstalling"
                 @click="doUninstall(false)"
-              >
-                {{ uninstalling ? 'Starting…' : 'Uninstall' }}
-              </button>
+              >{{ uninstalling ? 'Starting…' : 'Uninstall' }}</button>
               <button
                 v-if="selected.quiet_uninstall_string"
                 class="btn-silent"
                 :disabled="uninstalling"
                 @click="doUninstall(true)"
-              >
-                Silent Uninstall
-              </button>
+              >Silent Uninstall</button>
             </div>
 
             <p v-if="!selected.uninstall_string" class="no-uninstall">
@@ -285,8 +408,8 @@ onMounted(loadApps)
             </p>
           </div>
         </div>
-      </main>
 
+      </main>
     </div>
   </div>
 </template>
@@ -295,18 +418,19 @@ onMounted(loadApps)
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
 :root {
-  --bg:       #0d0d0d;
-  --bg2:      #131313;
-  --bg3:      #1a1a1a;
-  --border:   #252525;
-  --border2:  #2e2e2e;
-  --text:     #d8d8d8;
-  --text2:    #888;
-  --text3:    #555;
-  --accent:   #4b8fd4;
-  --accent2:  #3a7abf;
-  --red:      #c0392b;
-  --red2:     #a93226;
+  --bg:      #0d0d0d;
+  --bg2:     #131313;
+  --bg3:     #1a1a1a;
+  --border:  #252525;
+  --border2: #2e2e2e;
+  --text:    #d8d8d8;
+  --text2:   #888;
+  --text3:   #555;
+  --accent:  #4b8fd4;
+  --accent2: #3a7abf;
+  --red:     #c0392b;
+  --red2:    #a93226;
+  --green:   #27ae60;
 }
 
 body {
@@ -318,11 +442,7 @@ body {
   font-size: 13px;
 }
 
-.layout {
-  display: flex;
-  flex-direction: column;
-  height: 100vh;
-}
+.layout { display: flex; flex-direction: column; height: 100vh; }
 
 /* ── Top bar ─────────────────────────────────────────── */
 .topbar {
@@ -336,18 +456,9 @@ body {
   flex-shrink: 0;
 }
 
-.brand {
-  font-size: 12px;
-  font-weight: 700;
-  color: #fff;
-  letter-spacing: .3px;
-  margin-right: 4px;
-}
+.brand { font-size: 12px; font-weight: 700; color: #fff; letter-spacing: .3px; margin-right: 4px; }
 
-.tabs {
-  display: flex;
-  gap: 2px;
-}
+.tabs { display: flex; gap: 2px; }
 
 .tab {
   display: flex;
@@ -362,7 +473,7 @@ body {
   font-size: 12px;
   transition: background .15s, color .15s;
 }
-.tab:hover { background: var(--bg3); color: var(--text); }
+.tab:hover  { background: var(--bg3); color: var(--text); }
 .tab.active { background: var(--bg3); color: #fff; }
 
 .tab-cnt {
@@ -378,9 +489,7 @@ body {
 
 .refresh {
   margin-left: auto;
-  display: flex;
-  align-items: center;
-  justify-content: center;
+  display: flex; align-items: center; justify-content: center;
   width: 28px; height: 28px;
   background: none;
   border: 1px solid var(--border2);
@@ -393,11 +502,7 @@ body {
 .refresh:disabled { opacity: .4; cursor: not-allowed; }
 
 /* ── Body ────────────────────────────────────────────── */
-.body {
-  display: flex;
-  flex: 1;
-  overflow: hidden;
-}
+.body { display: flex; flex: 1; overflow: hidden; }
 
 /* ── Sidebar ─────────────────────────────────────────── */
 .sidebar {
@@ -426,11 +531,7 @@ body {
 .state { padding: 16px; color: var(--text2); font-size: 12px; }
 .state.err { color: #e74c3c; }
 
-.list {
-  list-style: none;
-  overflow-y: auto;
-  flex: 1;
-}
+.list { list-style: none; overflow-y: auto; flex: 1; }
 .list::-webkit-scrollbar { width: 5px; }
 .list::-webkit-scrollbar-track { background: transparent; }
 .list::-webkit-scrollbar-thumb { background: var(--border2); border-radius: 3px; }
@@ -438,95 +539,171 @@ body {
 .item {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 7px 10px;
+  gap: 7px;
+  padding: 6px 10px;
   cursor: pointer;
   border-bottom: 1px solid #161616;
 }
 .item:hover  { background: var(--bg3); }
 .item.active { background: #172840; }
 
+.icon-wrap { flex-shrink: 0; width: 24px; height: 24px; display: flex; align-items: center; justify-content: center; }
+
+.list-icon { width: 24px; height: 24px; border-radius: 4px; object-fit: contain; }
+
 .badge {
   width: 24px; height: 24px;
   border-radius: 5px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 11px;
-  font-weight: 700;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 11px; font-weight: 700;
   color: rgba(255,255,255,.85);
   flex-shrink: 0;
 }
 
-.item-name {
-  flex: 1;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 12px;
-}
+.item-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
 
-.item-size {
-  font-size: 11px;
-  color: var(--text3);
+.plat {
   flex-shrink: 0;
+  font-size: 9px;
+  font-weight: 700;
+  padding: 1px 4px;
+  border-radius: 3px;
+  letter-spacing: .3px;
 }
+.plat.steam { background: #1a2a3a; color: #5ba4cf; }
+.plat.epic  { background: #2a1a2a; color: #c48fcf; }
+
+.item-size { font-size: 11px; color: var(--text3); flex-shrink: 0; }
 
 /* ── Detail ──────────────────────────────────────────── */
-.detail {
-  flex: 1;
-  overflow-y: auto;
-  padding: 24px 28px;
-}
+.detail { flex: 1; overflow-y: auto; padding: 0; display: flex; flex-direction: column; }
 .detail::-webkit-scrollbar { width: 5px; }
 .detail::-webkit-scrollbar-thumb { background: var(--border2); border-radius: 3px; }
 
+/* ── Leftover panel ──────────────────────────────────── */
+.lo-panel {
+  background: #0e1a0e;
+  border-bottom: 1px solid #1a3a1a;
+  flex-shrink: 0;
+}
+
+.lo-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 16px;
+}
+
+.lo-ok { font-size: 12px; color: #4caf50; flex-shrink: 0; }
+.lo-ok strong { color: #81c784; }
+
+.lo-actions { display: flex; align-items: center; gap: 8px; flex: 1; }
+
+.lo-status { font-size: 12px; color: var(--text2); }
+.lo-status.lo-clean { color: #4caf50; }
+
+.btn-scan {
+  padding: 4px 12px;
+  background: #1a3a1a;
+  border: 1px solid #2a5a2a;
+  border-radius: 4px;
+  color: #81c784;
+  font-size: 12px;
+  cursor: pointer;
+  transition: background .15s;
+}
+.btn-scan:hover { background: #1f451f; }
+
+.btn-dismiss {
+  background: none;
+  border: none;
+  color: var(--text3);
+  font-size: 16px;
+  cursor: pointer;
+  padding: 0 4px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+.btn-dismiss:hover { color: var(--text); }
+
+.lo-list { list-style: none; border-top: 1px solid #1a3a1a; }
+
+.lo-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 8px 16px;
+  border-bottom: 1px solid #1a3a1a;
+}
+.lo-item:last-child { border-bottom: none; }
+
+.lo-kind {
+  flex-shrink: 0;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 2px 6px;
+  border-radius: 3px;
+  margin-top: 1px;
+  text-transform: uppercase;
+  letter-spacing: .3px;
+}
+.lo-kind.registry { background: #2a1a0a; color: #d4a855; }
+.lo-kind.folder   { background: #0a1a2a; color: #5ba4d4; }
+.lo-kind.file     { background: #1a0a2a; color: #a07ad4; }
+
+.lo-info { flex: 1; min-width: 0; }
+.lo-desc { display: block; font-size: 12px; color: var(--text); }
+.lo-path {
+  display: block;
+  font-size: 11px;
+  color: var(--text3);
+  font-family: 'Cascadia Code', 'Consolas', monospace;
+  word-break: break-all;
+  margin-top: 2px;
+}
+
+.btn-lo-del {
+  flex-shrink: 0;
+  padding: 3px 10px;
+  background: #2a0a0a;
+  border: 1px solid #4a1a1a;
+  border-radius: 4px;
+  color: #e88;
+  font-size: 11px;
+  cursor: pointer;
+  transition: background .15s;
+}
+.btn-lo-del:hover:not(:disabled) { background: #3a1010; }
+.btn-lo-del:disabled { opacity: .4; cursor: not-allowed; }
+
+/* ── App card ────────────────────────────────────────── */
 .empty {
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 12px;
-  margin-top: 80px;
+  padding: 80px 28px 28px;
   color: var(--text3);
   font-size: 13px;
 }
+.empty.shifted { padding-top: 40px; }
 
-.card { max-width: 680px; }
+.card { max-width: 680px; padding: 24px 28px; }
+.card.with-banner { padding-top: 20px; }
 
-.card-header {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  margin-bottom: 20px;
-}
-
+.card-header { display: flex; align-items: center; gap: 14px; margin-bottom: 20px; }
 .app-icon-wrap { flex-shrink: 0; }
-
-.app-icon {
-  width: 40px; height: 40px;
-  border-radius: 8px;
-  image-rendering: pixelated;
-}
-
+.app-icon { width: 40px; height: 40px; border-radius: 8px; image-rendering: pixelated; }
 .app-icon-badge {
   width: 40px; height: 40px;
   border-radius: 8px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 18px;
-  font-weight: 700;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 18px; font-weight: 700;
   color: rgba(255,255,255,.85);
 }
-
 .card-title-block { display: flex; flex-direction: column; gap: 4px; }
-
-.card-title-block h2 {
-  font-size: 17px;
-  font-weight: 600;
-  color: #fff;
-  line-height: 1.2;
-}
+.card-title-block h2 { font-size: 17px; font-weight: 600; color: #fff; line-height: 1.2; }
+.title-badges { display: flex; gap: 4px; flex-wrap: wrap; }
 
 .cat-badge {
   display: inline-block;
@@ -534,36 +711,20 @@ body {
   border-radius: 4px;
   font-size: 11px;
   font-weight: 500;
-  align-self: flex-start;
 }
-.cat-badge.system  { background: #2a2a1a; color: #c8b400; }
-.cat-badge.steam   { background: #1a2a3a; color: #5ba4cf; }
-.cat-badge.epic    { background: #2a1a2a; color: #c48fcf; }
+.cat-badge.system { background: #2a2a1a; color: #c8b400; }
+.cat-badge.steam  { background: #1a2a3a; color: #5ba4cf; }
+.cat-badge.epic   { background: #2a1a2a; color: #c48fcf; }
 
-.info-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 13px;
-  margin-bottom: 20px;
-}
+.info-table { width: 100%; border-collapse: collapse; font-size: 13px; margin-bottom: 20px; }
 .info-table td {
   padding: 8px 10px;
   border-bottom: 1px solid var(--border);
   vertical-align: top;
   line-height: 1.4;
 }
-.info-table td.key {
-  color: var(--text2);
-  width: 90px;
-  white-space: nowrap;
-  font-size: 12px;
-}
-.info-table td.mono {
-  font-family: 'Cascadia Code', 'Consolas', monospace;
-  font-size: 11px;
-  word-break: break-all;
-  color: #aaa;
-}
+.info-table td.key { color: var(--text2); width: 90px; white-space: nowrap; font-size: 12px; }
+.info-table td.mono { font-family: 'Cascadia Code', 'Consolas', monospace; font-size: 11px; word-break: break-all; color: #aaa; }
 
 .actions { display: flex; flex-direction: column; gap: 8px; }
 
@@ -604,9 +765,5 @@ body {
 .btn-silent:hover:not(:disabled) { background: var(--border2); color: var(--text); }
 .btn-silent:disabled { opacity: .4; cursor: not-allowed; }
 
-.no-uninstall {
-  font-size: 12px;
-  color: var(--text3);
-  font-style: italic;
-}
+.no-uninstall { font-size: 12px; color: var(--text3); font-style: italic; }
 </style>
