@@ -47,6 +47,11 @@ fn categorize(name: &str, publisher: &Option<String>, uninstall: &Option<String>
         return AppCategory::Epic;
     }
 
+    // Visual Studio internal MSI packages (always named vs_xxxx)
+    if nl.starts_with("vs_") {
+        return AppCategory::System;
+    }
+
     // Windows update KB articles
     if nl.starts_with("update for windows")
         || nl.starts_with("security update")
@@ -56,6 +61,28 @@ fn categorize(name: &str, publisher: &Option<String>, uninstall: &Option<String>
         || nl.starts_with("service pack for")
     {
         return AppCategory::System;
+    }
+
+    // Python sub-components (keep the main Python X.Y.Z install as Regular)
+    if nl.starts_with("python ") {
+        let python_sub: &[&str] = &[
+            "add to path", "core interpreter", "development librar",
+            "documentation (", "pip bootstrap", "standard library",
+            "tcl/tk support", "test suite", "executables (",
+        ];
+        for pat in python_sub {
+            if nl.contains(pat) {
+                return AppCategory::System;
+            }
+        }
+    }
+
+    // NVIDIA driver: publisher is NVIDIA and name ends with a bare version number (locale-independent)
+    if pl.contains("nvidia") || nl.starts_with("nvidia ") {
+        let last = nl.split_whitespace().last().unwrap_or("");
+        if last.contains('.') && last.chars().all(|c| c.is_ascii_digit() || c == '.') {
+            return AppCategory::System;
+        }
     }
 
     // System components by name
@@ -99,9 +126,22 @@ fn categorize(name: &str, publisher: &Option<String>, uninstall: &Option<String>
         "intel(r) ethernet connection",
         // AMD system components (not user-facing Adrenalin)
         "amd chipset driver", "amd psp driver", "amd pci driver",
-        // NVIDIA system components (not GeForce Experience / Control Panel)
+        // NVIDIA system components
         "nvidia physx system", "nvidia hd audio driver",
-        "nvidia usb-c driver", "nvidia frameview",
+        "nvidia usb-c driver", "nvidia frameview", "nvidia install application",
+        // Windows Extension SDKs and Certification Kits
+        "windows desktop extension sdk", "windows iot extension sdk",
+        "windows mobile extension sdk", "windows team extension sdk",
+        "windows software development kit",
+        "windows app certification kit",
+        // Windows deployment / kit tools
+        "winappdeploy", "kits configuration installer",
+        // Microsoft Edge WebView2 (runtime, not the browser itself)
+        "microsoft edge webview2", "webview2 runtime",
+        // Microsoft GameInput (input device driver component)
+        "microsoft gameinput",
+        // Visual Studio Setup internal components
+        "visual studio setup",
         // OEM system tools
         "hp support assistant", "hp sure sense",
         "dell supportassist", "dell update", "dell command update",
