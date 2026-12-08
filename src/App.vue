@@ -1,4 +1,4 @@
-<script setup lang="ts">
+﻿<script setup lang="ts">
 import { ref, onMounted, computed } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 
@@ -87,24 +87,26 @@ onMounted(loadApps)
       <div v-else class="detail-card">
         <h2>{{ selected.name }}</h2>
         <table class="info-table">
-          <tr v-if="selected.version">
-            <td>Version</td><td>{{ selected.version }}</td>
-          </tr>
-          <tr v-if="selected.publisher">
-            <td>Publisher</td><td>{{ selected.publisher }}</td>
-          </tr>
-          <tr v-if="selected.install_location">
-            <td>Location</td><td>{{ selected.install_location }}</td>
-          </tr>
-          <tr v-if="selected.install_date">
-            <td>Installed</td><td>{{ selected.install_date }}</td>
-          </tr>
-          <tr>
-            <td>Size</td><td>{{ formatSize(selected.estimated_size_kb) }}</td>
-          </tr>
-          <tr>
-            <td>Source</td><td>{{ selected.source }}</td>
-          </tr>
+          <tbody>
+            <tr v-if="selected.version">
+              <td>Version</td><td>{{ selected.version }}</td>
+            </tr>
+            <tr v-if="selected.publisher">
+              <td>Publisher</td><td>{{ selected.publisher }}</td>
+            </tr>
+            <tr v-if="selected.install_location">
+              <td>Location</td><td>{{ selected.install_location }}</td>
+            </tr>
+            <tr v-if="selected.install_date">
+              <td>Installed</td><td>{{ selected.install_date }}</td>
+            </tr>
+            <tr>
+              <td>Size</td><td>{{ formatSize(selected.estimated_size_kb) }}</td>
+            </tr>
+            <tr>
+              <td>Source</td><td>{{ selected.source }}</td>
+            </tr>
+          </tbody>
         </table>
         <div class="actions">
           <button class="btn-uninstall" disabled>Uninstall (coming soon)</button>
