@@ -1,6 +1,21 @@
 use serde::{Deserialize, Serialize};
 use anyhow::Result;
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub enum AppCategory {
+    Regular,
+    System,
+    Steam,
+    Epic,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub enum AppSource {
+    HklmX64,
+    HklmX86,
+    Hkcu,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppInfo {
     pub id: String,
@@ -13,13 +28,75 @@ pub struct AppInfo {
     pub quiet_uninstall_string: Option<String>,
     pub estimated_size_kb: Option<u32>,
     pub source: AppSource,
+    pub category: AppCategory,
+    pub icon_path: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub enum AppSource {
-    HklmX64,
-    HklmX86,
-    Hkcu,
+fn categorize(name: &str, publisher: &Option<String>, uninstall: &Option<String>) -> AppCategory {
+    let nl = name.to_lowercase();
+    let pl = publisher.as_deref().unwrap_or("").to_lowercase();
+    let ul = uninstall.as_deref().unwrap_or("").to_lowercase();
+
+    // Steam — uninstall string references steam
+    if ul.contains("steam://uninstall") || (ul.contains("steam") && ul.contains("uninstall")) {
+        return AppCategory::Steam;
+    }
+
+    // Epic Games
+    if pl.contains("epic games") || ul.contains("epicgameslauncher") || ul.contains("epic games") {
+        return AppCategory::Epic;
+    }
+
+    // Windows system components — by name patterns
+    let sys_name: &[&str] = &[
+        "windows sdk", "windows app sdk", "windows kits",
+        "microsoft visual c++", "visual c++ ", "vc_redist",
+        "microsoft .net", ".net framework", ".net runtime", ".net desktop",
+        "asp.net", "winrt", "windows runtime",
+        "directx", "directx for windows",
+        "microsoft windows", "windows defender",
+        "windows driver kit", "wdk supplement",
+        "universal crt",
+    ];
+    for pat in sys_name {
+        if nl.contains(pat) {
+            return AppCategory::System;
+        }
+    }
+
+    // Windows update KB articles
+    if nl.starts_with("update for windows")
+        || nl.starts_with("security update")
+        || nl.starts_with("hotfix")
+        || nl.starts_with("cumulative update")
+        || nl.starts_with("definition update")
+    {
+        return AppCategory::System;
+    }
+
+    // Microsoft publisher + system keywords
+    if pl.contains("microsoft") {
+        let ms_sys: &[&str] = &[
+            "redistributable",
+            " runtime",
+            " sdk ",
+            " tools",
+            " pack",
+            "framework",
+            "component",
+            "driver",
+            "update",
+            "policy",
+            "service pack",
+        ];
+        for pat in ms_sys {
+            if nl.contains(pat) {
+                return AppCategory::System;
+            }
+        }
+    }
+
+    AppCategory::Regular
 }
 
 #[cfg(windows)]
@@ -100,30 +177,41 @@ pub fn scan_installed_apps() -> Result<Vec<AppInfo>> {
                 let name = read_reg_string(subkey, "DisplayName");
                 if let Some(display_name) = name {
                     if !display_name.is_empty() {
+                        let publisher = read_reg_string(subkey, "Publisher");
+                        let uninstall_string = read_reg_string(subkey, "UninstallString");
+                        let category = categorize(&display_name, &publisher, &uninstall_string);
+                        let icon_path = read_reg_string(subkey, "DisplayIcon");
+
                         apps.push(AppInfo {
                             id: subkey_name.clone(),
                             name: display_name,
                             version: read_reg_string(subkey, "DisplayVersion"),
-                            publisher: read_reg_string(subkey, "Publisher"),
+                            publisher,
                             install_location: read_reg_string(subkey, "InstallLocation"),
                             install_date: read_reg_string(subkey, "InstallDate"),
-                            uninstall_string: read_reg_string(subkey, "UninstallString"),
+                            uninstall_string,
                             quiet_uninstall_string: read_reg_string(
                                 subkey,
                                 "QuietUninstallString",
                             ),
                             estimated_size_kb: read_reg_dword(subkey, "EstimatedSize"),
                             source: source.clone(),
+                            category,
+                            icon_path,
                         });
                     }
                 }
-                unsafe { let _ = RegCloseKey(subkey); }
+                unsafe {
+                    let _ = RegCloseKey(subkey);
+                }
             }
 
             index += 1;
         }
 
-        unsafe { let _ = RegCloseKey(hkey); }
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
     }
 
     apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
