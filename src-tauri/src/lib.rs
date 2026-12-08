@@ -1,6 +1,18 @@
 ﻿mod scanner;
 
+use serde::{Deserialize, Serialize};
 use scanner::{scan_installed_apps, AppInfo};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LeftoverItem {
+    pub kind: String,       // "registry" | "folder" | "file"
+    pub path: String,       // display path shown to user
+    pub reg_root: String,   // "HKLM" or "HKCU"  (empty for files)
+    pub reg_subkey: String, // subkey without root (empty for files)
+    pub description: String,
+}
+
+// ─── Tauri commands ───────────────────────────────────────────────────────────
 
 #[tauri::command]
 fn get_installed_apps() -> Result<Vec<AppInfo>, String> {
@@ -76,19 +88,132 @@ fn run_uninstall(
     Ok(())
 }
 
-// â”€â”€â”€ helpers â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+/// Scans for leftover registry keys and install folders after an uninstall.
+#[tauri::command]
+fn scan_leftovers(
+    app_id: String,
+    app_name: String,
+    install_location: Option<String>,
+    publisher: Option<String>,
+) -> Vec<LeftoverItem> {
+    let _ = app_name; // may use later
+    let mut results = Vec::new();
+
+    #[cfg(windows)]
+    {
+        // Uninstall registry keys
+        let uninstall_subkeys = [
+            format!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{}", app_id),
+            format!("SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{}", app_id),
+        ];
+        for subkey in &uninstall_subkeys {
+            if reg_key_exists(windows::Win32::System::Registry::HKEY_LOCAL_MACHINE, subkey) {
+                results.push(LeftoverItem {
+                    kind: "registry".into(),
+                    path: format!("HKEY_LOCAL_MACHINE\\{}", subkey),
+                    reg_root: "HKLM".into(),
+                    reg_subkey: subkey.clone(),
+                    description: "Uninstall registry entry".into(),
+                });
+            }
+        }
+        let hkcu_subkey = format!(
+            "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{}",
+            app_id
+        );
+        if reg_key_exists(windows::Win32::System::Registry::HKEY_CURRENT_USER, &hkcu_subkey) {
+            results.push(LeftoverItem {
+                kind: "registry".into(),
+                path: format!("HKEY_CURRENT_USER\\{}", hkcu_subkey),
+                reg_root: "HKCU".into(),
+                reg_subkey: hkcu_subkey,
+                description: "Uninstall registry entry (current user)".into(),
+            });
+        }
+
+        // Publisher SOFTWARE key — skip major system publishers to avoid showing dangerous paths
+        if let Some(pub_name) = &publisher {
+            let clean: String = pub_name.chars().filter(|c| !c.is_control()).collect();
+            let clean = clean.trim();
+            let cl = clean.to_lowercase();
+            let is_system_vendor = cl.contains("microsoft") || cl.contains("apple")
+                || cl.contains("google") || cl.contains("oracle")
+                || cl.contains("intel") || cl.contains("amd")
+                || cl.contains("nvidia") || cl.contains("realtek");
+            if !clean.is_empty() && clean.len() < 100 && !is_system_vendor {
+                let pub_subkey = format!("SOFTWARE\\{}", clean);
+                for (root_label, root_hkey) in &[
+                    ("HKLM", windows::Win32::System::Registry::HKEY_LOCAL_MACHINE),
+                    ("HKCU", windows::Win32::System::Registry::HKEY_CURRENT_USER),
+                ] {
+                    if reg_key_exists(*root_hkey, &pub_subkey) {
+                        results.push(LeftoverItem {
+                            kind: "registry".into(),
+                            path: format!("HKEY_{}\\{}", root_label, pub_subkey),
+                            reg_root: root_label.to_string(),
+                            reg_subkey: pub_subkey.clone(),
+                            description: format!("Publisher registry key: {}", clean),
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Check if install directory still exists
+    if let Some(loc) = &install_location {
+        let loc = loc.trim();
+        let loc_lower = loc.to_lowercase();
+        let is_sys_dir = loc_lower.contains("\\windows\\")
+            || loc_lower.contains("\\system32")
+            || loc_lower == "c:\\windows";
+        if !loc.is_empty() && !is_sys_dir && std::path::Path::new(loc).exists() {
+            results.push(LeftoverItem {
+                kind: "folder".into(),
+                path: loc.to_string(),
+                reg_root: String::new(),
+                reg_subkey: String::new(),
+                description: "Installation folder still exists".into(),
+            });
+        }
+    }
+
+    results
+}
+
+/// Deletes a single leftover item (registry key tree or folder).
+#[tauri::command]
+fn delete_leftover(kind: String, reg_root: String, reg_subkey: String, path: String) -> Result<(), String> {
+    match kind.as_str() {
+        "registry" => {
+            #[cfg(windows)]
+            {
+                delete_registry_key_tree(&reg_root, &reg_subkey)
+                    .map_err(|e| format!("{e}\n\nNote: Deleting HKLM keys requires running as Administrator."))
+            }
+            #[cfg(not(windows))]
+            Err("Registry operations not supported on this platform".into())
+        }
+        "folder" => std::fs::remove_dir_all(&path)
+            .map_err(|e| format!("Failed to delete folder '{path}': {e}")),
+        "file" => std::fs::remove_file(&path)
+            .map_err(|e| format!("Failed to delete file '{path}': {e}")),
+        _ => Err(format!("Unknown leftover type: {kind}")),
+    }
+}
+
+// ─── helpers ──────────────────────────────────────────────────────────────────
 
 fn parse_cmd(cmd: &str) -> Result<(String, Vec<String>), String> {
     let cmd = cmd.trim();
     if cmd.starts_with('"') {
-        // "C:\path\exe.exe" /args...
         if let Some(end) = cmd[1..].find('"') {
             let exe = cmd[1..end + 1].to_string();
             let rest = cmd[end + 2..].trim();
             return Ok((exe, shell_split(rest)));
         }
     }
-    // Unquoted: first token is exe
     if let Some(sp) = cmd.find(' ') {
         return Ok((cmd[..sp].to_string(), shell_split(&cmd[sp + 1..])));
     }
@@ -147,6 +272,38 @@ fn shell_open_url(url: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Returns true if the given subkey exists under the specified registry root.
+#[cfg(windows)]
+fn reg_key_exists(root: windows::Win32::System::Registry::HKEY, subkey: &str) -> bool {
+    use windows::Win32::System::Registry::*;
+    use windows::core::PCWSTR;
+    let path_wide: Vec<u16> = subkey.encode_utf16().chain([0u16]).collect();
+    let mut hkey = HKEY::default();
+    let ok = unsafe {
+        RegOpenKeyExW(root, PCWSTR(path_wide.as_ptr()), Some(0), KEY_READ, &mut hkey).is_ok()
+    };
+    if ok {
+        unsafe { let _ = RegCloseKey(hkey); }
+    }
+    ok
+}
+
+/// Recursively deletes a registry key tree.
+#[cfg(windows)]
+fn delete_registry_key_tree(root: &str, subkey: &str) -> Result<(), String> {
+    use windows::Win32::System::Registry::*;
+    use windows::core::PCWSTR;
+    let hroot = match root {
+        "HKLM" => HKEY_LOCAL_MACHINE,
+        "HKCU" => HKEY_CURRENT_USER,
+        _ => return Err(format!("Unknown registry root: {root}")),
+    };
+    let path_wide: Vec<u16> = subkey.encode_utf16().chain([0u16]).collect();
+    unsafe { RegDeleteTreeW(hroot, PCWSTR(path_wide.as_ptr())) }
+        .ok()
+        .map_err(|e| format!("RegDeleteTreeW failed: {e}"))
+}
+
 #[cfg(windows)]
 #[allow(unsafe_op_in_unsafe_fn)]
 unsafe fn extract_icon_gdi(path: &str) -> Option<String> {
@@ -159,7 +316,6 @@ unsafe fn extract_icon_gdi(path: &str) -> Option<String> {
     };
     use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON};
     use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, DrawIconEx, DI_NORMAL};
-    
 
     let wide: Vec<u16> = path.encode_utf16().chain([0u16]).collect();
     let size: i32 = 24;
@@ -243,7 +399,7 @@ unsafe fn extract_icon_gdi(path: &str) -> Option<String> {
     Some(format!("data:image/png;base64,{}", b64_encode(&png_buf)))
 }
 
-// â”€â”€â”€ Tauri app bootstrap â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ─── Tauri app bootstrap ──────────────────────────────────────────────────────
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -262,8 +418,9 @@ pub fn run() {
             get_installed_apps,
             get_icon_data,
             run_uninstall,
+            scan_leftovers,
+            delete_leftover,
         ])
         .run(tauri::generate_context!())
         .expect("error while building tauri application");
 }
-
