@@ -63,6 +63,7 @@ const uninstalledApp = ref<AppInfo | null>(null)
 const leftovers = ref<LeftoverItem[]>([])
 const leftoverState = ref<'idle' | 'scanning' | 'done'>('idle')
 const deletingPaths = ref<string[]>([])
+const selectedLeftovers = ref<Set<string>>(new Set())
 
 // ── Lazy-load icon directive ─────────────────────────────────────────────────
 const vVisible = {
@@ -255,16 +256,51 @@ async function deleteLeftover(item: LeftoverItem) {
     })
     leftovers.value = leftovers.value.filter(l => l.path !== item.path)
   } catch (e) {
-    alert(`Failed to delete:\n${e}`)
+    const msg = String(e)
+    const needsAdmin = msg.includes('0x80070005') || msg.toLowerCase().includes('access') || msg.toLowerCase().includes('denied')
+    if (needsAdmin) {
+      const restart = await showConfirm(
+        'Administrator Required',
+        'Deleting HKLM registry keys requires running as Administrator.\n\nRestart the app as Administrator?',
+        'Restart as Admin',
+        false,
+      )
+      if (restart) await invoke('restart_as_admin')
+    } else {
+      await showConfirm('Failed to delete', msg, 'OK', false)
+    }
   } finally {
     deletingPaths.value = deletingPaths.value.filter(p => p !== item.path)
   }
+}
+
+function toggleLeftover(path: string) {
+  const s = new Set(selectedLeftovers.value)
+  if (s.has(path)) s.delete(path); else s.add(path)
+  selectedLeftovers.value = s
+}
+
+function toggleAllLeftovers() {
+  if (selectedLeftovers.value.size === leftovers.value.length) {
+    selectedLeftovers.value = new Set()
+  } else {
+    selectedLeftovers.value = new Set(leftovers.value.map(l => l.path))
+  }
+}
+
+async function deleteSelected() {
+  const toDelete = leftovers.value.filter(l => selectedLeftovers.value.has(l.path))
+  for (const item of toDelete) {
+    await deleteLeftover(item)
+  }
+  selectedLeftovers.value = new Set()
 }
 
 function dismissLeftover() {
   uninstalledApp.value = null
   leftovers.value = []
   leftoverState.value = 'idle'
+  selectedLeftovers.value = new Set()
 }
 
 onMounted(loadApps)
@@ -362,20 +398,47 @@ onMounted(loadApps)
             <button @click="dismissLeftover" class="btn-dismiss" title="Dismiss">×</button>
           </div>
 
-          <ul v-if="leftoverState === 'done' && leftovers.length > 0" class="lo-list">
-            <li v-for="item in leftovers" :key="item.path" class="lo-item">
-              <span class="lo-kind" :class="item.kind">{{ item.kind }}</span>
-              <div class="lo-info">
-                <span class="lo-desc">{{ item.description }}</span>
-                <span class="lo-path">{{ item.path }}</span>
-              </div>
+          <div v-if="leftoverState === 'done' && leftovers.length > 0" class="lo-results">
+            <div class="lo-toolbar">
+              <label class="lo-select-all">
+                <input
+                  type="checkbox"
+                  :checked="selectedLeftovers.size === leftovers.length && leftovers.length > 0"
+                  :indeterminate="selectedLeftovers.size > 0 && selectedLeftovers.size < leftovers.length"
+                  @change="toggleAllLeftovers"
+                />
+                Select All ({{ selectedLeftovers.size }} / {{ leftovers.length }})
+              </label>
               <button
-                class="btn-lo-del"
-                :disabled="deletingPaths.includes(item.path)"
-                @click="deleteLeftover(item)"
-              >{{ deletingPaths.includes(item.path) ? '…' : 'Delete' }}</button>
-            </li>
-          </ul>
+                class="btn-lo-del-sel"
+                :disabled="selectedLeftovers.size === 0 || deletingPaths.length > 0"
+                @click="deleteSelected"
+              >
+                {{ deletingPaths.length > 0 ? 'Deleting…' : `Delete Selected (${selectedLeftovers.size})` }}
+              </button>
+            </div>
+            <ul class="lo-list">
+              <li v-for="item in leftovers" :key="item.path" class="lo-item" :class="{ selected: selectedLeftovers.has(item.path) }">
+                <input
+                  type="checkbox"
+                  class="lo-check"
+                  :checked="selectedLeftovers.has(item.path)"
+                  :disabled="deletingPaths.includes(item.path)"
+                  @change="toggleLeftover(item.path)"
+                />
+                <span class="lo-kind" :class="item.kind">{{ item.kind }}</span>
+                <div class="lo-info">
+                  <span class="lo-desc">{{ item.description }}</span>
+                  <span class="lo-path">{{ item.path }}</span>
+                </div>
+                <button
+                  class="btn-lo-del"
+                  :disabled="deletingPaths.includes(item.path)"
+                  @click="deleteLeftover(item)"
+                >{{ deletingPaths.includes(item.path) ? '…' : 'Delete' }}</button>
+              </li>
+            </ul>
+          </div>
         </div>
 
         <!-- Empty state -->
@@ -721,6 +784,42 @@ body {
 }
 .btn-dismiss:hover { color: var(--text); }
 
+.lo-results { display: flex; flex-direction: column; }
+
+.lo-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 7px 16px;
+  background: #0a1a0a;
+  border-top: 1px solid #1a3a1a;
+  gap: 12px;
+}
+
+.lo-select-all {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  color: var(--text2);
+  cursor: pointer;
+  user-select: none;
+}
+.lo-select-all input { cursor: pointer; accent-color: var(--accent); }
+
+.btn-lo-del-sel {
+  padding: 4px 14px;
+  background: var(--red);
+  color: #fff;
+  border: none;
+  border-radius: 4px;
+  font-size: 12px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.btn-lo-del-sel:hover:not(:disabled) { background: var(--red2); }
+.btn-lo-del-sel:disabled { opacity: .4; cursor: not-allowed; }
+
 .lo-list { list-style: none; border-top: 1px solid #1a3a1a; }
 
 .lo-item {
@@ -729,8 +828,12 @@ body {
   gap: 10px;
   padding: 8px 16px;
   border-bottom: 1px solid #1a3a1a;
+  transition: background .1s;
 }
+.lo-item.selected { background: rgba(75, 143, 212, .07); }
 .lo-item:last-child { border-bottom: none; }
+
+.lo-check { margin-top: 3px; cursor: pointer; accent-color: var(--accent); flex-shrink: 0; }
 
 .lo-kind {
   flex-shrink: 0;
