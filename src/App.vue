@@ -365,11 +365,10 @@ onMounted(loadApps)
         <div class="search-row">
           <input v-model="search" class="search" placeholder="Search apps or publisher…" type="search" />
           <button class="refresh" @click="loadApps" :disabled="loading" title="Refresh list">
-            <svg :class="['refresh-icon', { spin: loading }]" width="13" height="13" viewBox="0 0 16 16" fill="currentColor">
+            <svg :class="['refresh-icon', { spin: loading }]" width="15" height="15" viewBox="0 0 16 16" fill="currentColor">
               <path d="M8 3a5 5 0 1 0 4.546 2.914.5.5 0 0 1 .908-.417A6 6 0 1 1 8 2v1z"/>
               <path d="M8 4.466V.534a.25.25 0 0 1 .41-.192l2.36 1.966c.12.1.12.284 0 .384L8.41 4.658A.25.25 0 0 1 8 4.466z"/>
             </svg>
-            Refresh
           </button>
         </div>
 
@@ -714,16 +713,15 @@ body {
 .refresh {
   display: flex;
   align-items: center;
-  gap: 5px;
-  padding: 5px 10px;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  flex-shrink: 0;
   background: var(--bg3);
   border: 1px solid var(--border2);
   border-radius: 5px;
   color: var(--text2);
-  font-size: 12px;
   cursor: pointer;
-  white-space: nowrap;
-  flex-shrink: 0;
   transition: background .15s, color .15s, border-color .15s;
 }
 .refresh:hover { background: var(--border2); color: var(--text); border-color: var(--accent2); }
