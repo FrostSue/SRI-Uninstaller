@@ -65,11 +65,10 @@ const leftoverState = ref<'idle' | 'scanning' | 'done'>('idle')
 const deletingPaths = ref<string[]>([])
 const selectedLeftovers = ref<Set<string>>(new Set())
 
-// Snapshot state
+// Snapshot state (auto-taken before uninstall, never shown to user)
 interface SnapshotStatus { taken: boolean; reg_count: number; fs_count: number }
 const snapshot = ref<SnapshotStatus | null>(null)
-const takingSnapshot = ref(false)
-const diffingSnapshot = ref(false)
+const snapshotScanDone = ref(false)
 
 // ── Lazy-load icon directive ─────────────────────────────────────────────────
 const vVisible = {
@@ -203,6 +202,8 @@ async function selectApp(app: AppInfo) {
 async function doUninstall(quiet: boolean) {
   if (!selected.value?.uninstall_string) return
   const app = selected.value
+  // Auto-snapshot silently before confirming — cheap, happens in background
+  invoke<SnapshotStatus>('take_snapshot').then(s => { snapshot.value = s }).catch(() => {})
   const label = quiet && app.quiet_uninstall_string ? 'Silent uninstall' : 'Uninstall'
   const platformNote = app.category === 'Steam'
     ? ' Steam will open its own uninstall dialog.'
@@ -242,13 +243,29 @@ async function doUninstall(quiet: boolean) {
 async function scanLeftovers() {
   if (!uninstalledApp.value) return
   leftoverState.value = 'scanning'
+  snapshotScanDone.value = false
   try {
-    leftovers.value = await invoke<LeftoverItem[]>('scan_leftovers', {
-      appId: uninstalledApp.value.id,
-      appName: uninstalledApp.value.name,
-      installLocation: uninstalledApp.value.install_location,
-      publisher: uninstalledApp.value.publisher,
-    })
+    const app = uninstalledApp.value
+    // Run rule-based scan and snapshot diff in parallel
+    const [ruleItems, diffItems] = await Promise.all([
+      invoke<LeftoverItem[]>('scan_leftovers', {
+        appId: app.id,
+        appName: app.name,
+        installLocation: app.install_location,
+        publisher: app.publisher,
+      }),
+      snapshot.value
+        ? invoke<LeftoverItem[]>('diff_snapshot', { appName: app.name, publisher: app.publisher })
+        : Promise.resolve([] as LeftoverItem[]),
+    ])
+    // Merge, deduplicating by path
+    const seen = new Set<string>()
+    const merged: LeftoverItem[] = []
+    for (const item of [...ruleItems, ...diffItems]) {
+      if (!seen.has(item.path)) { seen.add(item.path); merged.push(item) }
+    }
+    leftovers.value = merged
+    snapshotScanDone.value = !!snapshot.value
   } catch (e) { console.error(e) }
   leftoverState.value = 'done'
 }
@@ -304,34 +321,6 @@ async function deleteSelected() {
   selectedLeftovers.value = new Set()
 }
 
-async function takeSnapshot() {
-  if (!selected.value) return
-  takingSnapshot.value = true
-  try {
-    snapshot.value = await invoke<SnapshotStatus>('take_snapshot')
-  } catch (e) { console.error(e) } finally {
-    takingSnapshot.value = false
-  }
-}
-
-async function compareSnapshot() {
-  if (!uninstalledApp.value || !snapshot.value) return
-  diffingSnapshot.value = true
-  try {
-    const items = await invoke<LeftoverItem[]>('diff_snapshot', {
-      appName: uninstalledApp.value.name,
-      publisher: uninstalledApp.value.publisher,
-    })
-    // Merge with existing leftovers, deduplicating by path
-    const existing = new Set(leftovers.value.map(l => l.path))
-    for (const item of items) {
-      if (!existing.has(item.path)) leftovers.value.push(item)
-    }
-    leftoverState.value = 'done'
-  } catch (e) { console.error(e) } finally {
-    diffingSnapshot.value = false
-  }
-}
 
 function dismissLeftover() {
   uninstalledApp.value = null
@@ -339,6 +328,7 @@ function dismissLeftover() {
   leftoverState.value = 'idle'
   selectedLeftovers.value = new Set()
   snapshot.value = null
+  snapshotScanDone.value = false
 }
 
 onMounted(loadApps)
@@ -365,12 +355,6 @@ onMounted(loadApps)
           <span class="tab-cnt">{{ tab.cnt }}</span>
         </button>
       </nav>
-      <button class="refresh" @click="loadApps" :disabled="loading" title="Refresh">
-        <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor">
-          <path d="M8 3a5 5 0 1 0 4.546 2.914.5.5 0 0 1 .908-.417A6 6 0 1 1 8 2v1z"/>
-          <path d="M8 4.466V.534a.25.25 0 0 1 .41-.192l2.36 1.966c.12.1.12.284 0 .384L8.41 4.658A.25.25 0 0 1 8 4.466z"/>
-        </svg>
-      </button>
     </header>
 
     <!-- Body -->
@@ -378,7 +362,16 @@ onMounted(loadApps)
 
       <!-- Sidebar -->
       <aside class="sidebar">
-        <input v-model="search" class="search" placeholder="Search apps or publisher…" type="search" />
+        <div class="search-row">
+          <input v-model="search" class="search" placeholder="Search apps or publisher…" type="search" />
+          <button class="refresh" @click="loadApps" :disabled="loading" title="Refresh list">
+            <svg :class="['refresh-icon', { spin: loading }]" width="13" height="13" viewBox="0 0 16 16" fill="currentColor">
+              <path d="M8 3a5 5 0 1 0 4.546 2.914.5.5 0 0 1 .908-.417A6 6 0 1 1 8 2v1z"/>
+              <path d="M8 4.466V.534a.25.25 0 0 1 .41-.192l2.36 1.966c.12.1.12.284 0 .384L8.41 4.658A.25.25 0 0 1 8 4.466z"/>
+            </svg>
+            Refresh
+          </button>
+        </div>
 
         <div class="sort-bar">
           <button :class="['sort-btn', { active: sortBy === 'name' }]" @click="toggleSort('name')">
@@ -427,18 +420,17 @@ onMounted(loadApps)
             <div class="lo-actions">
               <button v-if="leftoverState === 'idle'" @click="scanLeftovers" class="btn-scan">
                 Scan for leftovers
+                <span v-if="snapshot" class="scan-snap-badge" title="Snapshot available — diff will run automatically">+ snapshot</span>
               </button>
-              <span v-else-if="leftoverState === 'scanning'" class="lo-status">Scanning…</span>
-              <span v-else-if="leftoverState === 'done' && leftovers.length === 0" class="lo-status lo-clean">
-                ✓ No leftovers found
+              <span v-else-if="leftoverState === 'scanning'" class="lo-status">
+                Scanning{{ snapshot ? ' + comparing snapshot' : '' }}…
               </span>
-              <button
-                v-if="snapshot && !diffingSnapshot"
-                class="btn-diff"
-                @click="compareSnapshot"
-                :title="'Compare against before-snapshot to find confirmed leftovers'"
-              >Compare Snapshot</button>
-              <span v-if="diffingSnapshot" class="lo-status">Diffing…</span>
+              <span v-else-if="leftoverState === 'done' && leftovers.length === 0" class="lo-status lo-clean">
+                ✓ No leftovers found{{ snapshotScanDone ? ' (rule-based + snapshot diff)' : '' }}
+              </span>
+              <span v-if="leftoverState === 'done' && snapshotScanDone && leftovers.length > 0" class="scan-method-hint">
+                rule-based + snapshot diff
+              </span>
             </div>
             <button @click="dismissLeftover" class="btn-dismiss" title="Dismiss">×</button>
           </div>
@@ -554,23 +546,6 @@ onMounted(loadApps)
             <p v-else-if="selected.category === 'Epic'" class="platform-note">
               Epic Games app — will open the Epic Games Launcher uninstaller.
             </p>
-
-            <!-- Snapshot -->
-            <div class="snapshot-row">
-              <button
-                class="btn-snapshot"
-                :disabled="takingSnapshot || !!snapshot"
-                @click="takeSnapshot"
-                :title="snapshot ? `Snapshot ready — ${snapshot.reg_count} registry + ${snapshot.fs_count} filesystem entries` : 'Capture system state before uninstalling for precise leftover detection'"
-              >
-                <span v-if="takingSnapshot">Snapshotting…</span>
-                <span v-else-if="snapshot">✓ Snapshot ready ({{ snapshot.reg_count }} reg, {{ snapshot.fs_count }} fs)</span>
-                <span v-else>Take Snapshot</span>
-              </button>
-              <span class="snapshot-hint" v-if="!snapshot">
-                Optional — take before uninstalling for diff-based leftover detection
-              </span>
-            </div>
 
             <div class="btn-row">
               <button
@@ -714,8 +689,17 @@ body {
   background: var(--bg2);
 }
 
-.search {
+.search-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   margin: 8px;
+  flex-shrink: 0;
+}
+
+.search {
+  flex: 1;
+  min-width: 0;
   padding: 6px 10px;
   background: var(--bg3);
   border: 1px solid var(--border2);
@@ -723,10 +707,31 @@ body {
   color: var(--text);
   font-size: 12px;
   outline: none;
-  flex-shrink: 0;
 }
 .search:focus { border-color: var(--accent2); }
 .search::placeholder { color: var(--text3); }
+
+.refresh {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  background: var(--bg3);
+  border: 1px solid var(--border2);
+  border-radius: 5px;
+  color: var(--text2);
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background .15s, color .15s, border-color .15s;
+}
+.refresh:hover { background: var(--border2); color: var(--text); border-color: var(--accent2); }
+.refresh:disabled { opacity: .4; cursor: not-allowed; }
+
+.refresh-icon { flex-shrink: 0; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.refresh-icon.spin { animation: spin .6s linear infinite; }
 
 .sort-bar {
   display: flex;
@@ -997,45 +1002,27 @@ body {
   border-radius: 3px;
 }
 
-/* ── Snapshot ────────────────────────────────────────── */
-.snapshot-row {
-  display: flex;
+/* ── Scan method indicators ──────────────────────────── */
+.scan-snap-badge {
+  display: inline-flex;
   align-items: center;
-  gap: 10px;
-  padding: 8px 10px;
-  background: #0d1a0d;
-  border: 1px solid #1a3a1a;
-  border-radius: 5px;
-}
-
-.btn-snapshot {
-  padding: 5px 14px;
-  background: #0a2a0a;
-  border: 1px solid #1e5a1e;
-  border-radius: 4px;
-  color: #6cce6c;
-  font-size: 12px;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background .15s;
-}
-.btn-snapshot:hover:not(:disabled) { background: #0f3a0f; }
-.btn-snapshot:disabled { opacity: .7; cursor: default; }
-
-.snapshot-hint { font-size: 11px; color: var(--text3); line-height: 1.4; }
-
-.btn-diff {
-  padding: 4px 12px;
+  margin-left: 6px;
+  padding: 1px 6px;
   background: #0a1a2a;
-  border: 1px solid #1a3a5a;
-  border-radius: 4px;
+  border: 1px solid #1a4a7a;
+  border-radius: 10px;
   color: var(--accent);
-  font-size: 12px;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background .15s;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: .2px;
+  vertical-align: middle;
 }
-.btn-diff:hover { background: #0d2235; }
+
+.scan-method-hint {
+  font-size: 11px;
+  color: var(--accent);
+  opacity: .7;
+}
 
 .btn-row { display: flex; gap: 8px; }
 
