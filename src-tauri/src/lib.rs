@@ -193,6 +193,7 @@ fn scan_leftovers(
 
     // ── 4. Common filesystem locations ────────────────────────────────────────
     let dir_name = safe_dirname(&app_name);
+    let pub_dir  = publisher.as_deref().map(safe_dirname).unwrap_or_default();
     let env_dirs = [
         ("APPDATA",      "Application data (Roaming)"),
         ("LOCALAPPDATA", "Application data (Local)"),
@@ -200,6 +201,7 @@ fn scan_leftovers(
     ];
     for (env, desc) in &env_dirs {
         if let Ok(base) = std::env::var(env) {
+            // Check <base>\AppName
             let full = format!("{}\\{}", base, dir_name);
             if !full.is_empty() && std::path::Path::new(&full).exists() {
                 push(LeftoverItem {
@@ -209,6 +211,29 @@ fn scan_leftovers(
                     reg_subkey: String::new(),
                     description: desc.to_string(),
                 });
+            }
+            // Check <base>\PublisherName (folder) and <base>\PublisherName\AppName (nested)
+            if !pub_dir.is_empty() && pub_dir != dir_name {
+                let pub_full = format!("{}\\{}", base, pub_dir);
+                let nested   = format!("{}\\{}", pub_full, dir_name);
+                // Prefer the specific nested path; fall back to publisher folder only if nested absent
+                if std::path::Path::new(&nested).exists() {
+                    push(LeftoverItem {
+                        kind: "folder".into(),
+                        path: nested,
+                        reg_root: String::new(),
+                        reg_subkey: String::new(),
+                        description: format!("{} (publisher subfolder)", desc),
+                    });
+                } else if std::path::Path::new(&pub_full).exists() {
+                    push(LeftoverItem {
+                        kind: "folder".into(),
+                        path: pub_full,
+                        reg_root: String::new(),
+                        reg_subkey: String::new(),
+                        description: format!("{} (publisher folder)", desc),
+                    });
+                }
             }
         }
     }
