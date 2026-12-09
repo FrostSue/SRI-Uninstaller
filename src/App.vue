@@ -65,6 +65,12 @@ const leftoverState = ref<'idle' | 'scanning' | 'done'>('idle')
 const deletingPaths = ref<string[]>([])
 const selectedLeftovers = ref<Set<string>>(new Set())
 
+// Snapshot state
+interface SnapshotStatus { taken: boolean; reg_count: number; fs_count: number }
+const snapshot = ref<SnapshotStatus | null>(null)
+const takingSnapshot = ref(false)
+const diffingSnapshot = ref(false)
+
 // ── Lazy-load icon directive ─────────────────────────────────────────────────
 const vVisible = {
   mounted(el: any, binding: any) {
@@ -154,6 +160,7 @@ async function loadApps() {
   uninstalledApp.value = null
   leftovers.value = []
   leftoverState.value = 'idle'
+  snapshot.value = null
   Object.keys(iconCache).forEach(k => delete iconCache[k])
   try {
     apps.value = await invoke<AppInfo[]>('get_installed_apps')
@@ -176,6 +183,7 @@ async function maybeLoadIcon(app: AppInfo) {
 }
 
 async function selectApp(app: AppInfo) {
+  snapshot.value = null
   selected.value = app
   if (app.id in iconCache) {
     selectedIcon.value = iconCache[app.id]
@@ -296,11 +304,41 @@ async function deleteSelected() {
   selectedLeftovers.value = new Set()
 }
 
+async function takeSnapshot() {
+  if (!selected.value) return
+  takingSnapshot.value = true
+  try {
+    snapshot.value = await invoke<SnapshotStatus>('take_snapshot')
+  } catch (e) { console.error(e) } finally {
+    takingSnapshot.value = false
+  }
+}
+
+async function compareSnapshot() {
+  if (!uninstalledApp.value || !snapshot.value) return
+  diffingSnapshot.value = true
+  try {
+    const items = await invoke<LeftoverItem[]>('diff_snapshot', {
+      appName: uninstalledApp.value.name,
+      publisher: uninstalledApp.value.publisher,
+    })
+    // Merge with existing leftovers, deduplicating by path
+    const existing = new Set(leftovers.value.map(l => l.path))
+    for (const item of items) {
+      if (!existing.has(item.path)) leftovers.value.push(item)
+    }
+    leftoverState.value = 'done'
+  } catch (e) { console.error(e) } finally {
+    diffingSnapshot.value = false
+  }
+}
+
 function dismissLeftover() {
   uninstalledApp.value = null
   leftovers.value = []
   leftoverState.value = 'idle'
   selectedLeftovers.value = new Set()
+  snapshot.value = null
 }
 
 onMounted(loadApps)
@@ -394,6 +432,13 @@ onMounted(loadApps)
               <span v-else-if="leftoverState === 'done' && leftovers.length === 0" class="lo-status lo-clean">
                 ✓ No leftovers found
               </span>
+              <button
+                v-if="snapshot && !diffingSnapshot"
+                class="btn-diff"
+                @click="compareSnapshot"
+                :title="'Compare against before-snapshot to find confirmed leftovers'"
+              >Compare Snapshot</button>
+              <span v-if="diffingSnapshot" class="lo-status">Diffing…</span>
             </div>
             <button @click="dismissLeftover" class="btn-dismiss" title="Dismiss">×</button>
           </div>
@@ -509,6 +554,23 @@ onMounted(loadApps)
             <p v-else-if="selected.category === 'Epic'" class="platform-note">
               Epic Games app — will open the Epic Games Launcher uninstaller.
             </p>
+
+            <!-- Snapshot -->
+            <div class="snapshot-row">
+              <button
+                class="btn-snapshot"
+                :disabled="takingSnapshot || !!snapshot"
+                @click="takeSnapshot"
+                :title="snapshot ? `Snapshot ready — ${snapshot.reg_count} registry + ${snapshot.fs_count} filesystem entries` : 'Capture system state before uninstalling for precise leftover detection'"
+              >
+                <span v-if="takingSnapshot">Snapshotting…</span>
+                <span v-else-if="snapshot">✓ Snapshot ready ({{ snapshot.reg_count }} reg, {{ snapshot.fs_count }} fs)</span>
+                <span v-else>Take Snapshot</span>
+              </button>
+              <span class="snapshot-hint" v-if="!snapshot">
+                Optional — take before uninstalling for diff-based leftover detection
+              </span>
+            </div>
 
             <div class="btn-row">
               <button
@@ -934,6 +996,46 @@ body {
   border-left: 2px solid var(--border2);
   border-radius: 3px;
 }
+
+/* ── Snapshot ────────────────────────────────────────── */
+.snapshot-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  background: #0d1a0d;
+  border: 1px solid #1a3a1a;
+  border-radius: 5px;
+}
+
+.btn-snapshot {
+  padding: 5px 14px;
+  background: #0a2a0a;
+  border: 1px solid #1e5a1e;
+  border-radius: 4px;
+  color: #6cce6c;
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background .15s;
+}
+.btn-snapshot:hover:not(:disabled) { background: #0f3a0f; }
+.btn-snapshot:disabled { opacity: .7; cursor: default; }
+
+.snapshot-hint { font-size: 11px; color: var(--text3); line-height: 1.4; }
+
+.btn-diff {
+  padding: 4px 12px;
+  background: #0a1a2a;
+  border: 1px solid #1a3a5a;
+  border-radius: 4px;
+  color: var(--accent);
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background .15s;
+}
+.btn-diff:hover { background: #0d2235; }
 
 .btn-row { display: flex; gap: 8px; }
 
