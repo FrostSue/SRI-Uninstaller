@@ -29,8 +29,10 @@ pub fn run() {
             commands::get_installed_apps,
             commands::get_icon_data,
             commands::run_uninstall,
+            commands::check_removed,
             commands::scan_leftovers,
             commands::delete_leftover,
+            commands::is_elevated,
             commands::restart_as_admin,
         ])
         .run(tauri::generate_context!())
