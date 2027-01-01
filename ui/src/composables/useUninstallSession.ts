@@ -36,6 +36,9 @@ export function useUninstallSession(
     starting.value || deleting.value || state.value === 'checking' || state.value === 'scanning')
   const confirmedRemoved = computed(() =>
     state.value !== 'started' && state.value !== 'checking')
+  /** The cleanup that is lost when SRI restarts or another uninstaller starts. */
+  const unfinished = computed(() =>
+    app.value && (state.value === 'removed' || leftovers.value.length > 0) ? app.value.name : null)
 
   invoke<boolean>('is_elevated').then(value => { elevated.value = value }, () => {})
 
@@ -70,10 +73,34 @@ export function useUninstallSession(
       reset({ ...target })
       return true
     } catch (e) {
-      void ask({ title: 'Uninstall failed', message: toAppError(e).message, notice: true })
+      const error = toAppError(e)
+      if (error.code === 'AccessDenied' && !elevated.value) {
+        void offerRestart(target.name)
+      } else {
+        void ask({ title: 'Uninstall failed', message: error.message, notice: true })
+      }
       return false
     } finally {
       starting.value = false
+    }
+  }
+
+  async function offerRestart(name: string) {
+    let message = `Windows did not start the uninstaller of ${name}, because it needs administrator rights.\n\nRestart SRI as administrator, then uninstall ${name} again.`
+    if (unfinished.value) {
+      message += `\n\nThe unfinished cleanup of ${unfinished.value} will be lost, and you cannot get it back.`
+    }
+    const ok = await ask({
+      title: 'Administrator rights needed',
+      message,
+      confirmLabel: 'Restart as administrator',
+      danger: !!unfinished.value,
+    })
+    if (!ok) return
+    try {
+      await invoke('restart_as_admin')
+    } catch (e) {
+      void ask({ title: 'SRI was not restarted', message: toAppError(e).message, notice: true })
     }
   }
 
@@ -214,7 +241,7 @@ export function useUninstallSession(
   }
 
   return {
-    app, state, starting, deleting, busy, confirmedRemoved, elevated, notice,
+    app, state, starting, deleting, busy, confirmedRemoved, unfinished, notice,
     leftovers, foundNothing, selected,
     start, check, scan, toggle, toggleAll, remove, restartAsAdmin,
     needsAdmin, failureText,
