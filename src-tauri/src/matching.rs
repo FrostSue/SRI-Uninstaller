@@ -307,9 +307,19 @@ pub fn publisher_names(publisher: &str) -> HashSet<String> {
 }
 
 /// The names that may be used to find leftovers of `app` while `installed` is still present.
+/// A name that could also be the program's own publisher is dropped: "Logitech" by
+/// "Logitech Inc." must not lead to the folder that holds every Logitech product.
 pub fn usable_names(app: &AppInfo, installed: &[AppInfo]) -> HashSet<String> {
-    let own_publisher = normalize(app.publisher.as_deref().unwrap_or_default());
-    let mut taken: HashSet<String> = HashSet::from([own_publisher]);
+    let publisher = leading_names(app.publisher.as_deref().unwrap_or_default());
+    let mut names = install_names(app, installed);
+    names.retain(|name| !publisher.contains(name));
+    names
+}
+
+/// The names the registered install folder may have. Here the program's own publisher is fine,
+/// because the registry itself says that the folder belongs to this program.
+pub fn install_names(app: &AppInfo, installed: &[AppInfo]) -> HashSet<String> {
+    let mut taken: HashSet<String> = HashSet::new();
     for other in installed {
         taken.extend(claimed_names(other));
         // "Python Launcher" keeps its data below "Python", so the shorter name is not free.
@@ -320,7 +330,7 @@ pub fn usable_names(app: &AppInfo, installed: &[AppInfo]) -> HashSet<String> {
                 .unwrap_or_default(),
         );
         if let Some(publisher) = &other.publisher {
-            taken.extend(publisher_names(publisher));
+            taken.extend(leading_names(publisher));
         }
     }
     let mut names = own_names(app);
@@ -368,7 +378,7 @@ mod tests {
         let cases: &[(&str, &str, &[&str])] = &[
             (
                 "Notepad++ (64-bit x64)",
-                "Notepad++ Team",
+                "Don Ho",
                 &["notepad++", "notepad++64bitx64"],
             ),
             ("7-Zip 24.07 (x64)", "Igor Pavlov", &["7zip", "7zip2407x64"]),
@@ -390,7 +400,6 @@ mod tests {
             ),
             ("Foobar en-US", "", &["foobarenus"]),
             ("Foobar x64 HD", "", &["foobarx64hd"]),
-            ("Discord", "Discord Inc.", &["discord"]),
             // Too short
             ("Git", "The Git Development Community", &[]),
             ("Git 2.44.0", "The Git Development Community", &["git2440"]),
@@ -404,6 +413,9 @@ mod tests {
             ("WINDOWS", "Somebody", &[]),
             // Equal to its own publisher
             ("Logitech", "Logitech", &[]),
+            ("Logitech", "Logitech Inc.", &[]),
+            ("Logitech", "Logitech Europe S.A.", &[]),
+            ("Discord", "Discord Inc.", &[]),
             // Nothing left after normalizing
             ("", "", &[]),
             ("..", "", &[]),
