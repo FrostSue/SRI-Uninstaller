@@ -1,9 +1,7 @@
 mod scanner;
-pub mod snapshot;
 
 use scanner::{AppInfo, scan_installed_apps};
 use serde::{Deserialize, Serialize};
-use snapshot::{SnapshotState, SnapshotStatus};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LeftoverItem {
@@ -417,7 +415,7 @@ fn shell_open_url(url: &str) -> Result<(), String> {
 
 /// Enumerates immediate child key names under a registry path.
 #[cfg(windows)]
-pub(crate) fn reg_enum_subkeys(
+fn reg_enum_subkeys(
     root: windows::Win32::System::Registry::HKEY,
     path: &str,
 ) -> Vec<String> {
@@ -478,7 +476,7 @@ fn normalize_key(s: &str) -> String {
 
 /// Enumerates value names (not data) under a registry key.
 #[cfg(windows)]
-pub(crate) fn reg_read_value_names(
+fn reg_read_value_names(
     root: windows::Win32::System::Registry::HKEY,
     path: &str,
 ) -> Option<Vec<String>> {
@@ -673,40 +671,6 @@ unsafe fn extract_icon_gdi(path: &str) -> Option<String> {
     Some(format!("data:image/png;base64,{}", b64_encode(&png_buf)))
 }
 
-// ─── Snapshot commands ────────────────────────────────────────────────────────
-
-/// Captures the current system state (registry SOFTWARE keys + AppData/ProgramData
-/// filesystem entries) and stores it as the "before" snapshot. Returns the
-/// number of entries captured.
-#[tauri::command]
-fn take_snapshot(state: tauri::State<'_, SnapshotState>) -> SnapshotStatus {
-    let snap = snapshot::capture();
-    let status = SnapshotStatus {
-        taken: true,
-        reg_count: snap.reg_entries.len(),
-        fs_count: snap.fs_entries.len(),
-    };
-    *state.0.lock().unwrap() = Some(snap);
-    status
-}
-
-/// Takes a new "after" snapshot and diffs it against the stored "before" snapshot.
-/// Returns leftover items that survived the uninstall and match the app name.
-#[tauri::command]
-fn diff_snapshot(
-    state: tauri::State<'_, SnapshotState>,
-    app_name: String,
-    publisher: Option<String>,
-) -> Vec<LeftoverItem> {
-    // Clone before so the mutex is released before we capture the after snapshot
-    let before = match state.0.lock().unwrap().clone() {
-        Some(s) => s,
-        None => return vec![],
-    };
-    let after = snapshot::capture();
-    snapshot::diff_leftovers(&before, &after, &app_name, publisher.as_deref())
-}
-
 // ─── Restart as administrator ─────────────────────────────────────────────────
 
 #[tauri::command]
@@ -741,7 +705,6 @@ fn restart_as_admin(app: tauri::AppHandle) -> Result<(), String> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .manage(SnapshotState::default())
         .setup(|app| {
             if cfg!(debug_assertions) {
                 app.handle().plugin(
@@ -759,8 +722,6 @@ pub fn run() {
             scan_leftovers,
             delete_leftover,
             restart_as_admin,
-            take_snapshot,
-            diff_snapshot,
         ])
         .run(tauri::generate_context!())
         .expect("error while building tauri application");
