@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.1 - Unreleased
+## 0.1.1 - 2027-01-01
 
 This version fixes leftover cleanup that could delete data of other programs. Do not use the cleanup in 0.1.0.
 
