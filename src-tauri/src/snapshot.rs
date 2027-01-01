@@ -1,8 +1,8 @@
-use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use walkdir::WalkDir;
 
-use crate::{reg_enum_subkeys, reg_read_value_names, LeftoverItem};
+use crate::{LeftoverItem, reg_enum_subkeys, reg_read_value_names};
 
 // ─── Snapshot data ────────────────────────────────────────────────────────────
 
@@ -36,17 +36,23 @@ fn capture_registry_windows(snap: &mut SystemSnapshot) {
         use windows::Win32::System::Registry::*;
 
         let sw_roots: &[(&str, HKEY, &[&str])] = &[
-            ("HKLM", HKEY_LOCAL_MACHINE, &["SOFTWARE", "SOFTWARE\\WOW6432Node"]),
-            ("HKCU", HKEY_CURRENT_USER,  &["SOFTWARE"]),
+            (
+                "HKLM",
+                HKEY_LOCAL_MACHINE,
+                &["SOFTWARE", "SOFTWARE\\WOW6432Node"],
+            ),
+            ("HKCU", HKEY_CURRENT_USER, &["SOFTWARE"]),
         ];
         for (label, root, bases) in sw_roots {
             for base in *bases {
                 for sub in reg_enum_subkeys(*root, base) {
-                    snap.reg_entries.insert(format!("{}\\{}\\{}", label, base, sub));
+                    snap.reg_entries
+                        .insert(format!("{}\\{}\\{}", label, base, sub));
                     // One level deeper to catch CompanyName\ProductName patterns
                     let deeper = format!("{}\\{}", base, sub);
                     for sub2 in reg_enum_subkeys(*root, &deeper) {
-                        snap.reg_entries.insert(format!("{}\\{}\\{}", label, deeper, sub2));
+                        snap.reg_entries
+                            .insert(format!("{}\\{}\\{}", label, deeper, sub2));
                     }
                 }
             }
@@ -54,14 +60,27 @@ fn capture_registry_windows(snap: &mut SystemSnapshot) {
 
         // Run / startup values
         let run_paths: &[(&str, HKEY, &str)] = &[
-            ("HKLM", HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run"),
-            ("HKLM", HKEY_LOCAL_MACHINE, "SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Run"),
-            ("HKCU", HKEY_CURRENT_USER,  "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run"),
+            (
+                "HKLM",
+                HKEY_LOCAL_MACHINE,
+                "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run",
+            ),
+            (
+                "HKLM",
+                HKEY_LOCAL_MACHINE,
+                "SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Run",
+            ),
+            (
+                "HKCU",
+                HKEY_CURRENT_USER,
+                "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run",
+            ),
         ];
         for (label, root, path) in run_paths {
             if let Some(vals) = reg_read_value_names(*root, path) {
                 for v in vals {
-                    snap.reg_entries.insert(format!("{}\\{}\\{}", label, path, v));
+                    snap.reg_entries
+                        .insert(format!("{}\\{}\\{}", label, path, v));
                 }
             }
         }
@@ -73,36 +92,42 @@ fn capture_filesystem(snap: &mut SystemSnapshot) {
     for env_var in &["APPDATA", "LOCALAPPDATA"] {
         if let Ok(base) = std::env::var(env_var) {
             for entry in WalkDir::new(&base)
-                .min_depth(1).max_depth(3)
+                .min_depth(1)
+                .max_depth(3)
                 .follow_links(false)
                 .into_iter()
                 .filter_map(|e| e.ok())
             {
-                snap.fs_entries.insert(entry.path().to_string_lossy().to_string());
+                snap.fs_entries
+                    .insert(entry.path().to_string_lossy().to_string());
             }
         }
     }
     // ProgramData: depth 2
     if let Ok(base) = std::env::var("PROGRAMDATA") {
         for entry in WalkDir::new(&base)
-            .min_depth(1).max_depth(2)
+            .min_depth(1)
+            .max_depth(2)
             .follow_links(false)
             .into_iter()
             .filter_map(|e| e.ok())
         {
-            snap.fs_entries.insert(entry.path().to_string_lossy().to_string());
+            snap.fs_entries
+                .insert(entry.path().to_string_lossy().to_string());
         }
     }
     // Program Files: depth 1 (folder names only, expensive to go deeper)
     for env_var in &["ProgramFiles", "ProgramFiles(x86)"] {
         if let Ok(base) = std::env::var(env_var) {
             for entry in WalkDir::new(&base)
-                .min_depth(1).max_depth(1)
+                .min_depth(1)
+                .max_depth(1)
                 .follow_links(false)
                 .into_iter()
                 .filter_map(|e| e.ok())
             {
-                snap.fs_entries.insert(entry.path().to_string_lossy().to_string());
+                snap.fs_entries
+                    .insert(entry.path().to_string_lossy().to_string());
             }
         }
     }
@@ -122,7 +147,7 @@ pub fn diff_leftovers(
     publisher: Option<&str>,
 ) -> Vec<LeftoverItem> {
     let name_norm = normalize(app_name);
-    let pub_norm  = publisher.map(normalize).unwrap_or_default();
+    let pub_norm = publisher.map(normalize).unwrap_or_default();
 
     let mut results: Vec<LeftoverItem> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -140,7 +165,9 @@ pub fn diff_leftovers(
         if !matches_app(leaf) && !matches_app(entry) {
             continue;
         }
-        if !seen.insert(entry.clone()) { continue; }
+        if !seen.insert(entry.clone()) {
+            continue;
+        }
 
         // Parse "ROOT\rest" into reg_root + reg_subkey
         let (reg_root, reg_subkey) = split_reg_path(entry);
@@ -157,8 +184,12 @@ pub fn diff_leftovers(
     for entry in before.fs_entries.intersection(&after.fs_entries) {
         // Match against any component of the path
         let any_component = entry.split(['/', '\\']).any(|c| matches_app(c));
-        if !any_component { continue; }
-        if !seen.insert(entry.clone()) { continue; }
+        if !any_component {
+            continue;
+        }
+        if !seen.insert(entry.clone()) {
+            continue;
+        }
         let is_dir = std::path::Path::new(entry).is_dir();
         results.push(LeftoverItem {
             kind: if is_dir { "folder" } else { "file" }.into(),
@@ -175,7 +206,10 @@ pub fn diff_leftovers(
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
 fn normalize(s: &str) -> String {
-    s.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect()
+    s.to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect()
 }
 
 /// Splits "HKLM\SOFTWARE\Foo" into ("HKLM", "SOFTWARE\\Foo").
