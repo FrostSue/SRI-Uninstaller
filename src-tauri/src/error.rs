@@ -2,7 +2,7 @@ use serde::Serialize;
 use std::io;
 use windows::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_ELEVATION_REQUIRED, ERROR_FILE_NOT_FOUND, ERROR_LOCK_VIOLATION,
-    ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, WIN32_ERROR,
+    ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, ERROR_STOPPED_ON_SYMLINK, WIN32_ERROR,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -52,6 +52,7 @@ impl From<io::Error> for AppError {
             Some(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) => ErrorCode::NotFound,
             Some(ERROR_ACCESS_DENIED | ERROR_ELEVATION_REQUIRED) => ErrorCode::AccessDenied,
             Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION) => ErrorCode::InUse,
+            Some(ERROR_STOPPED_ON_SYMLINK) => ErrorCode::Protected,
             _ => ErrorCode::Other,
         };
         Self::new(code, error.to_string())
@@ -71,6 +72,7 @@ mod tests {
             (740, ErrorCode::AccessDenied),
             (32, ErrorCode::InUse),
             (33, ErrorCode::InUse),
+            (681, ErrorCode::Protected),
             (87, ErrorCode::Other),
             (1018, ErrorCode::Other),
         ] {
