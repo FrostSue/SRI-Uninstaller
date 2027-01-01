@@ -3,7 +3,7 @@
 
 use crate::error::{AppError, AppResult};
 use crate::launch::program_path;
-use crate::matching::{claimed_names, normalize, publisher_names, usable_names};
+use crate::matching::{claimed_names, install_names, normalize, publisher_names, usable_names};
 use crate::registry::{Hive, expand_env};
 use crate::scanner::AppInfo;
 use std::collections::HashSet;
@@ -340,6 +340,7 @@ pub struct Guard<'a> {
     folders: &'a ProtectedFolders,
     names: HashSet<String>,
     publishers: HashSet<String>,
+    /// The registered install folder, if it is safe to delete.
     install: Vec<LocalPath>,
     other_names: HashSet<String>,
     other_folders: Vec<LocalPath>,
@@ -368,7 +369,10 @@ impl<'a> Guard<'a> {
         };
         let install = removed.install_location.as_deref().and_then(install_folder);
         let mut forms = install.map(|path| path.forms()).unwrap_or_default();
-        forms.retain(|path| guard.matches(path.leaf()) && guard.check_location(path).is_ok());
+        let names = install_names(removed, installed);
+        forms.retain(|path| {
+            names.contains(&normalize(path.leaf())) && guard.check_location(path).is_ok()
+        });
         guard.install = forms;
         guard
     }
@@ -408,10 +412,10 @@ impl<'a> Guard<'a> {
             .as_ref()
             .filter(|vendor| self.is_publisher(vendor.leaf()))
             .and_then(LocalPath::parent);
-        let is_expected = parent.is_some_and(|p| roots.contains(&p))
-            || vendor_root.is_some_and(|p| roots.contains(&p))
-            || self.install.contains(path);
-        if !is_expected || !self.matches(path.leaf()) {
+        let is_data = self.matches(path.leaf())
+            && (parent.is_some_and(|p| roots.contains(&p))
+                || vendor_root.is_some_and(|p| roots.contains(&p)));
+        if !is_data && !self.install.contains(path) {
             return Err(AppError::protected(format!(
                 "{path} is not known to belong to the removed program"
             )));
