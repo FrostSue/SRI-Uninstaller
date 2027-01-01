@@ -59,7 +59,7 @@ pub struct Leftover {
 }
 
 /// Only a missing Uninstall key proves removal. Any other answer blocks.
-fn ensure_removed(hives: &Hives, app: &AppKey) -> AppResult<()> {
+pub fn ensure_removed(hives: &Hives, app: &AppKey) -> AppResult<()> {
     match registry::open(hives.root(app.source.hive()), &app.path()) {
         Ok(_) => Err(AppError::new(
             ErrorCode::StillInstalled,
