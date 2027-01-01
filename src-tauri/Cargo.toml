@@ -21,7 +21,6 @@ serde = { version = "1.0", features = ["derive"] }
 log = "0.4"
 tauri = { version = "2.13.0", features = [] }
 tauri-plugin-log = "2"
-anyhow = "1.0"
 png = "0.17"
 
 [target.'cfg(windows)'.dependencies]

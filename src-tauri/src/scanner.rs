@@ -1,7 +1,8 @@
-use anyhow::Result;
+use crate::registry::{self, Hive, Hives};
 use serde::{Deserialize, Serialize};
+use std::io;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, PartialEq)]
 pub enum AppCategory {
     Regular,
     System,
@@ -9,16 +10,53 @@ pub enum AppCategory {
     Epic,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum AppSource {
     HklmX64,
     HklmX86,
     Hkcu,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl AppSource {
+    pub const ALL: [AppSource; 3] = [AppSource::HklmX64, AppSource::HklmX86, AppSource::Hkcu];
+
+    pub fn hive(self) -> Hive {
+        match self {
+            AppSource::HklmX64 | AppSource::HklmX86 => Hive::Hklm,
+            AppSource::Hkcu => Hive::Hkcu,
+        }
+    }
+
+    pub fn uninstall_path(self) -> &'static str {
+        match self {
+            AppSource::HklmX64 | AppSource::Hkcu => {
+                "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall"
+            }
+            AppSource::HklmX86 => {
+                "SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall"
+            }
+        }
+    }
+}
+
+/// Identity of an installed program. The key name alone is not unique across sources.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct AppKey {
+    pub source: AppSource,
+    pub id: String,
+}
+
+impl AppKey {
+    pub fn path(&self) -> String {
+        format!("{}\\{}", self.source.uninstall_path(), self.id)
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct AppInfo {
     pub id: String,
+    /// Empty when the entry has no DisplayName. Such entries are hidden from the list but still
+    /// count as installed programs when deciding what may be deleted.
     pub name: String,
     pub version: Option<String>,
     pub publisher: Option<String>,
@@ -32,6 +70,85 @@ pub struct AppInfo {
     pub icon_path: Option<String>,
 }
 
+impl AppInfo {
+    pub fn key(&self) -> AppKey {
+        AppKey {
+            source: self.source,
+            id: self.id.clone(),
+        }
+    }
+}
+
+/// Every Uninstall entry that could be read, plus the first error hit on the way.
+pub struct Inventory {
+    pub entries: Vec<AppInfo>,
+    pub error: Option<io::Error>,
+}
+
+pub fn read_inventory(hives: &Hives) -> Inventory {
+    let mut entries = Vec::new();
+    let mut error = None;
+    for source in AppSource::ALL {
+        let root = hives.root(source.hive());
+        let ids = match registry::subkeys(root, source.uninstall_path()) {
+            Ok(ids) => ids,
+            Err(e) if registry::is_missing(&e) => continue,
+            Err(e) => {
+                error.get_or_insert(e);
+                continue;
+            }
+        };
+        for id in ids {
+            // A name that is not valid Unicode cannot be reopened, so "missing" proves nothing.
+            let readable = !id.contains('\u{FFFD}');
+            match read_entry(hives, &AppKey { source, id }) {
+                Ok(entry) => entries.push(entry),
+                Err(e) if readable && registry::is_missing(&e) => {}
+                Err(e) => {
+                    error.get_or_insert(e);
+                }
+            }
+        }
+    }
+    Inventory { entries, error }
+}
+
+pub fn read_entry(hives: &Hives, app: &AppKey) -> io::Result<AppInfo> {
+    let key = registry::open(hives.root(app.source.hive()), &app.path())?;
+    let text = |name: &str| match registry::read_string(&key, name) {
+        Ok(value) => Ok(value),
+        Err(e) if registry::is_missing(&e) => Ok(None),
+        Err(e) => Err(e),
+    };
+    let name = text("DisplayName")?.unwrap_or_default();
+    let publisher = text("Publisher")?;
+    let uninstall_string = text("UninstallString")?;
+    Ok(AppInfo {
+        id: app.id.clone(),
+        version: text("DisplayVersion")?,
+        install_location: text("InstallLocation")?,
+        install_date: text("InstallDate")?,
+        quiet_uninstall_string: text("QuietUninstallString")?,
+        estimated_size_kb: registry::read_dword(&key, "EstimatedSize"),
+        source: app.source,
+        category: categorize(&name, &publisher, &uninstall_string),
+        icon_path: text("DisplayIcon")?,
+        name,
+        publisher,
+        uninstall_string,
+    })
+}
+
+pub fn scan_installed_apps(hives: &Hives) -> Vec<AppInfo> {
+    let inventory = read_inventory(hives);
+    if let Some(error) = inventory.error {
+        log::warn!("some Uninstall entries could not be read: {error}");
+    }
+    let mut apps = inventory.entries;
+    apps.retain(|app| !app.name.is_empty());
+    apps.sort_by_cached_key(|app| app.name.to_lowercase());
+    apps
+}
 fn categorize(name: &str, publisher: &Option<String>, uninstall: &Option<String>) -> AppCategory {
     let nl = name.to_lowercase();
     let pl = publisher.as_deref().unwrap_or("").to_lowercase();
@@ -242,198 +359,28 @@ fn categorize(name: &str, publisher: &Option<String>, uninstall: &Option<String>
     AppCategory::Regular
 }
 
-#[cfg(windows)]
-pub fn scan_installed_apps() -> Result<Vec<AppInfo>> {
-    use windows::Win32::System::Registry::*;
-    use windows::core::PCWSTR;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::registry::testing::TestHive;
 
-    const UNINSTALL_PATH: &str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
-    const UNINSTALL_PATH_X86: &str =
-        "SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
-
-    let mut apps = Vec::new();
-
-    let roots: &[(HKEY, &str, AppSource)] = &[
-        (HKEY_LOCAL_MACHINE, UNINSTALL_PATH, AppSource::HklmX64),
-        (HKEY_LOCAL_MACHINE, UNINSTALL_PATH_X86, AppSource::HklmX86),
-        (HKEY_CURRENT_USER, UNINSTALL_PATH, AppSource::Hkcu),
-    ];
-
-    for (root_hkey, path, source) in roots {
-        let path_wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
-        let mut hkey = HKEY::default();
-
-        let res = unsafe {
-            RegOpenKeyExW(
-                *root_hkey,
-                PCWSTR(path_wide.as_ptr()),
-                Some(0),
-                KEY_READ,
-                &mut hkey,
-            )
-        };
-
-        if res.is_err() {
-            continue;
+    #[test]
+    fn same_id_in_every_source_stays_separate() {
+        let hive = TestHive::new();
+        for source in AppSource::ALL {
+            let path = format!("{}\\Foo", source.uninstall_path());
+            hive.set(source.hive(), &path, "DisplayName", &format!("{source:?}"));
         }
-
-        let mut index = 0u32;
-        loop {
-            let mut name_buf = vec![0u16; 256];
-            let mut name_len = name_buf.len() as u32;
-
-            let enum_res = unsafe {
-                RegEnumKeyExW(
-                    hkey,
-                    index,
-                    Some(windows::core::PWSTR(name_buf.as_mut_ptr())),
-                    &mut name_len,
-                    None,
-                    Some(windows::core::PWSTR::null()),
-                    None,
-                    None,
-                )
-            };
-
-            if enum_res.is_err() {
-                break;
-            }
-
-            let subkey_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
-            let subkey_path = format!("{}\\{}", path, subkey_name);
-            let subkey_path_wide: Vec<u16> = subkey_path
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
-
-            let mut subkey = HKEY::default();
-            let open_res = unsafe {
-                RegOpenKeyExW(
-                    *root_hkey,
-                    PCWSTR(subkey_path_wide.as_ptr()),
-                    Some(0),
-                    KEY_READ,
-                    &mut subkey,
-                )
-            };
-
-            if open_res.is_ok() {
-                let name = read_reg_string(subkey, "DisplayName");
-                if let Some(display_name) = name {
-                    if !display_name.is_empty() {
-                        let publisher = read_reg_string(subkey, "Publisher");
-                        let uninstall_string = read_reg_string(subkey, "UninstallString");
-                        let category = categorize(&display_name, &publisher, &uninstall_string);
-                        let icon_path = read_reg_string(subkey, "DisplayIcon");
-
-                        apps.push(AppInfo {
-                            id: subkey_name.clone(),
-                            name: display_name,
-                            version: read_reg_string(subkey, "DisplayVersion"),
-                            publisher,
-                            install_location: read_reg_string(subkey, "InstallLocation"),
-                            install_date: read_reg_string(subkey, "InstallDate"),
-                            uninstall_string,
-                            quiet_uninstall_string: read_reg_string(subkey, "QuietUninstallString"),
-                            estimated_size_kb: read_reg_dword(subkey, "EstimatedSize"),
-                            source: source.clone(),
-                            category,
-                            icon_path,
-                        });
-                    }
-                }
-                unsafe {
-                    let _ = RegCloseKey(subkey);
-                }
-            }
-
-            index += 1;
-        }
-
-        unsafe {
-            let _ = RegCloseKey(hkey);
-        }
+        hive.create(
+            Hive::Hklm,
+            &format!("{}\\Nameless", AppSource::HklmX64.uninstall_path()),
+        );
+        let apps = scan_installed_apps(&hive.hives());
+        let names: Vec<_> = apps.iter().map(|a| (a.id.as_str(), &*a.name)).collect();
+        assert_eq!(
+            names,
+            [("Foo", "Hkcu"), ("Foo", "HklmX64"), ("Foo", "HklmX86")]
+        );
+        assert_eq!(read_inventory(&hive.hives()).entries.len(), 4);
     }
-
-    apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-    apps.dedup_by(|a, b| a.id == b.id);
-
-    Ok(apps)
-}
-
-#[cfg(windows)]
-fn read_reg_string(hkey: windows::Win32::System::Registry::HKEY, value: &str) -> Option<String> {
-    use windows::Win32::System::Registry::*;
-    use windows::core::PCWSTR;
-
-    let value_wide: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut data_type = REG_VALUE_TYPE::default();
-    let mut data_size = 0u32;
-
-    let res = unsafe {
-        RegQueryValueExW(
-            hkey,
-            PCWSTR(value_wide.as_ptr()),
-            None,
-            Some(&mut data_type),
-            None,
-            Some(&mut data_size),
-        )
-    };
-
-    if res.is_err() || data_size == 0 {
-        return None;
-    }
-
-    let mut buf = vec![0u8; data_size as usize];
-    let res = unsafe {
-        RegQueryValueExW(
-            hkey,
-            PCWSTR(value_wide.as_ptr()),
-            None,
-            Some(&mut data_type),
-            Some(buf.as_mut_ptr()),
-            Some(&mut data_size),
-        )
-    };
-
-    if res.is_err() {
-        return None;
-    }
-
-    let u16_slice =
-        unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u16, data_size as usize / 2) };
-
-    let s = String::from_utf16_lossy(u16_slice);
-    let s = s.trim_end_matches('\0').to_string();
-    if s.is_empty() { None } else { Some(s) }
-}
-
-#[cfg(windows)]
-fn read_reg_dword(hkey: windows::Win32::System::Registry::HKEY, value: &str) -> Option<u32> {
-    use windows::Win32::System::Registry::*;
-    use windows::core::PCWSTR;
-
-    let value_wide: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut data_type = REG_VALUE_TYPE::default();
-    let mut data: u32 = 0;
-    let mut data_size = std::mem::size_of::<u32>() as u32;
-
-    let res = unsafe {
-        RegQueryValueExW(
-            hkey,
-            PCWSTR(value_wide.as_ptr()),
-            None,
-            Some(&mut data_type),
-            Some(&mut data as *mut u32 as *mut u8),
-            Some(&mut data_size),
-        )
-    };
-
-    if res.is_ok() { Some(data) } else { None }
-}
-
-#[cfg(not(windows))]
-pub fn scan_installed_apps() -> Result<Vec<AppInfo>> {
-    Ok(vec![])
 }

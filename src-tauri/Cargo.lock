@@ -2910,7 +2910,6 @@ dependencies = [
 name = "sri-uninstaller"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "log",
  "png 0.17.16",
  "serde",

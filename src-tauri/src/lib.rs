@@ -20,8 +20,8 @@ pub struct LeftoverItem {
 // ─── Tauri commands ───────────────────────────────────────────────────────────
 
 #[tauri::command]
-fn get_installed_apps() -> Result<Vec<AppInfo>, String> {
-    scan_installed_apps().map_err(|e| e.to_string())
+fn get_installed_apps() -> Vec<AppInfo> {
+    scan_installed_apps(&registry::Hives::live())
 }
 
 #[tauri::command]
