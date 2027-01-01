@@ -461,6 +461,28 @@ mod tests {
     }
 
     #[test]
+    fn another_edition_or_companion_keeps_the_shared_data() {
+        let pc = Pc::new();
+        pc.install(
+            AppSource::Hkcu,
+            "Cursor",
+            &[("DisplayName", "Cursor (User)")],
+        );
+        pc.install(
+            AppSource::Hkcu,
+            "Launcher",
+            &[("DisplayName", "Python Launcher")],
+        );
+        pc.folder("Users\\me\\AppData\\Roaming\\Cursor");
+        pc.hive.create(Hive::Hklm, "SOFTWARE\\Python\\PyLauncher");
+        pc.hive
+            .create(Hive::Hkcu, "SOFTWARE\\Python\\ContinuumAnalytics");
+        for name in ["Cursor", "Python 3.12.1 (64-bit)"] {
+            assert!(pc.scan(&app(name, "")).unwrap().is_empty(), "{name}");
+        }
+    }
+
+    #[test]
     fn a_program_installed_after_the_scan_protects_its_data() {
         let pc = Pc::new();
         let removed = app("Foobar", "");
