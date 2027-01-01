@@ -191,7 +191,6 @@ pub fn resolve_target(path: &LocalPath) -> AppResult<LocalPath> {
 /// Raw locations of the folders Windows and the user rely on.
 pub struct KnownFolders {
     pub windows: PathBuf,
-    pub system: PathBuf,
     pub users: PathBuf,
     pub profile: PathBuf,
     pub public: PathBuf,
@@ -228,7 +227,6 @@ impl KnownFolders {
             .ok_or_else(|| AppError::other("The app folder is unknown"))?;
         Ok(Self {
             windows: known_folder(&FOLDERID_Windows)?,
-            system: system_folder()?,
             users: known_folder(&FOLDERID_UserProfiles)?,
             profile: known_folder(&FOLDERID_Profile)?,
             public: known_folder(&FOLDERID_Public)?,
@@ -527,7 +525,6 @@ pub mod testing {
         let home = |path: &str| at("Users\\me").join(path);
         KnownFolders {
             windows: at("Windows"),
-            system: at("Windows\\System32"),
             users: at("Users"),
             profile: at("Users\\me"),
             public: at("Users\\Public"),
