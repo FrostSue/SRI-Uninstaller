@@ -446,8 +446,8 @@ impl<'a> Guard<'a> {
     }
 
     /// Refuses a key that also holds data of an installed program.
-    pub fn check_subkeys(&self, path: &str, subkeys: &[String]) -> AppResult<()> {
-        if subkeys
+    pub fn check_contents(&self, path: &str, names: &[String]) -> AppResult<()> {
+        if names
             .iter()
             .any(|name| self.other_names.contains(&normalize(name)))
         {
@@ -843,7 +843,7 @@ mod tests {
         assert!(guard.check_key(r"SOFTWARE\Foobar").is_err());
 
         let guard = Guard::new(&folders, &app("Foobar", ""), &[app("Barbaz 2.0", "")]);
-        let check = |name: &str| guard.check_subkeys(r"SOFTWARE\Foobar", &[name.into()]);
+        let check = |name: &str| guard.check_contents(r"SOFTWARE\Foobar", &[name.into()]);
         assert!(check("Settings").is_ok());
         assert!(check("Barbaz").is_err());
     }

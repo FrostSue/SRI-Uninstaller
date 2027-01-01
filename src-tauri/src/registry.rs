@@ -4,11 +4,18 @@
 use std::io;
 use windows::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS,
-    WIN32_ERROR,
+    ERROR_STOPPED_ON_SYMLINK, NTSTATUS, RtlNtStatusToDosError, WIN32_ERROR,
 };
 use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows::Win32::System::Registry::*;
 use windows::core::{PCWSTR, PWSTR};
+
+// The documented delete functions take a name and resolve it again, which can follow a link.
+// This one deletes exactly the key behind the handle.
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtDeleteKey(key: HKEY) -> NTSTATUS;
+}
 
 const DELETE: REG_SAM_FLAGS = REG_SAM_FLAGS(0x0001_0000);
 
@@ -115,7 +122,10 @@ pub fn open(root: HKEY, path: &str) -> io::Result<Key> {
 }
 
 pub fn subkeys(root: HKEY, path: &str) -> io::Result<Vec<String>> {
-    let key = open(root, path)?;
+    child_names(&open(root, path)?)
+}
+
+fn child_names(key: &Key) -> io::Result<Vec<String>> {
     enumerate(MAX_KEY_NAME, |index, name, len| unsafe {
         RegEnumKeyExW(key.0, index, Some(name), len, None, None, None, None)
     })
@@ -215,27 +225,56 @@ pub fn expand_env(text: &str) -> String {
     }
 }
 
-/// True if the key itself is a registry symbolic link, whose target would be hit by a delete.
-pub fn is_link(root: HKEY, path: &str) -> io::Result<bool> {
-    let key = open_with(root, path, REG_OPTION_OPEN_LINK.0, KEY_QUERY_VALUE)?;
+/// Opens a key without following registry links. A link anywhere in the path is an error.
+fn open_plain(root: HKEY, path: &str, access: REG_SAM_FLAGS) -> io::Result<Key> {
+    let (parent, leaf) = match path.rsplit_once('\\') {
+        Some((parent, leaf)) => (Some(open_plain(root, parent, KEY_READ)?), leaf),
+        None => (None, path),
+    };
+    let root = parent.as_ref().map_or(root, |key| key.0);
+    let key = open_with(root, leaf, REG_OPTION_OPEN_LINK.0, KEY_READ | access)?;
     match read_raw(&key, "SymbolicLinkValue") {
-        Ok((kind, _)) => Ok(kind == REG_LINK),
-        Err(e) if is_missing(&e) => Ok(false),
+        Ok((REG_LINK, _)) => Err(os_error(ERROR_STOPPED_ON_SYMLINK)),
+        Ok(_) => Ok(key),
+        Err(e) if is_missing(&e) => Ok(key),
         Err(e) => Err(e),
     }
 }
 
-/// Deletes a key and everything below it. The key must have a parent below the root handle.
-pub fn delete_tree(root: HKEY, path: &str) -> io::Result<()> {
-    let (parent, leaf) = path
-        .rsplit_once('\\')
-        .ok_or_else(|| os_error(ERROR_INVALID_PARAMETER))?;
-    let leaf = wide_path(leaf)?;
-    let access = DELETE | KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE;
-    let parent = open_with(root, parent, 0, access)?;
-    check(unsafe { RegDeleteTreeW(parent.0, PCWSTR(leaf.as_ptr())) })
+/// Names of all keys below `path`. Fails if any of them is a link or cannot be read.
+pub fn descendants(root: HKEY, path: &str) -> io::Result<Vec<String>> {
+    fn collect(key: &Key, names: &mut Vec<String>) -> io::Result<()> {
+        for name in child_names(key)? {
+            collect(&open_plain(key.0, &name, KEY_READ)?, names)?;
+            names.push(name);
+        }
+        Ok(())
+    }
+    let mut names = Vec::new();
+    collect(&open_plain(root, path, KEY_READ)?, &mut names)?;
+    Ok(names)
 }
 
+/// Deletes a key and everything below it. Nothing is deleted if there is a link in the tree.
+/// The key must have a parent below the root handle.
+pub fn delete_tree(root: HKEY, path: &str) -> io::Result<()> {
+    fn delete(key: Key) -> io::Result<()> {
+        for name in child_names(&key)? {
+            match open_plain(key.0, &name, DELETE) {
+                Ok(child) => delete(child)?,
+                Err(e) if is_missing(&e) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let status = unsafe { NtDeleteKey(key.0) };
+        check(WIN32_ERROR(unsafe { RtlNtStatusToDosError(status) }))
+    }
+    if !path.contains('\\') {
+        return Err(os_error(ERROR_INVALID_PARAMETER));
+    }
+    descendants(root, path)?;
+    delete(open_plain(root, path, DELETE)?)
+}
 pub fn delete_value(root: HKEY, path: &str, name: &str) -> io::Result<()> {
     let name = wide(name)?;
     let key = open_with(root, path, 0, KEY_SET_VALUE)?;
@@ -315,9 +354,119 @@ pub mod testing {
             .unwrap();
         }
 
+        /// Creates a link that is real but leads nowhere: a private hive cannot be reached by name.
+        pub fn link(&self, hive: Hive, path: &str, target: &str) {
+            link(self.hives().root(hive), path, target);
+        }
         pub fn exists(&self, hive: Hive, path: &str) -> bool {
             open(self.hives().root(hive), path).is_ok()
         }
+    }
+
+    /// A uniquely named key in the live HKCU\Software, for tests that need links to work.
+    /// Removed on drop together with the links in it, never with what they lead to.
+    pub struct ScratchKey {
+        pub root: HKEY,
+        key: Option<Key>,
+    }
+
+    impl ScratchKey {
+        pub fn new() -> Self {
+            let dir = TempDir::new();
+            let name = dir.path().file_name().unwrap().to_str().unwrap();
+            let key = create(HKEY_CURRENT_USER, &format!("Software\\{name}"));
+            Self {
+                root: key.0,
+                key: Some(key),
+            }
+        }
+
+        pub fn create(&self, path: &str) {
+            create(self.root, path);
+        }
+
+        pub fn link(&self, path: &str, target: &str) {
+            link(self.root, path, target);
+        }
+
+        pub fn exists(&self, path: &str) -> bool {
+            open(self.root, path).is_ok()
+        }
+    }
+
+    impl Drop for ScratchKey {
+        fn drop(&mut self) {
+            fn remove(key: Key) {
+                for name in child_names(&key).unwrap_or_default() {
+                    let access = KEY_READ | DELETE;
+                    if let Ok(child) = open_with(key.0, &name, REG_OPTION_OPEN_LINK.0, access) {
+                        remove(child);
+                    }
+                }
+                let _ = unsafe { NtDeleteKey(key.0) };
+            }
+            if let Some(key) = self.key.take() {
+                remove(key);
+            }
+        }
+    }
+
+    fn link(root: HKEY, path: &str, target: &str) {
+        create(root, path.rsplit_once('\\').unwrap().0);
+        let path = wide_path(path).unwrap();
+        let mut key = HKEY::default();
+        check(unsafe {
+            RegCreateKeyExW(
+                root,
+                PCWSTR(path.as_ptr()),
+                None,
+                None,
+                REG_OPTION_CREATE_LINK,
+                KEY_ALL_ACCESS,
+                None,
+                &mut key,
+                None,
+            )
+        })
+        .unwrap();
+        let key = Key(key);
+        let target = object_name(&create(root, target));
+        let bytes: Vec<u8> = target.iter().flat_map(|unit| unit.to_le_bytes()).collect();
+        let name = wide("SymbolicLinkValue").unwrap();
+        check(unsafe {
+            RegSetValueExW(key.0, PCWSTR(name.as_ptr()), None, REG_LINK, Some(&bytes))
+        })
+        .unwrap();
+    }
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryKey(
+            key: HKEY,
+            class: i32,
+            data: *mut u8,
+            size: u32,
+            needed: *mut u32,
+        ) -> NTSTATUS;
+    }
+
+    /// The full kernel name of a key, which is what a link has to contain.
+    fn object_name(key: &Key) -> Vec<u16> {
+        const KEY_NAME_INFORMATION: i32 = 3;
+        let mut data = vec![0u8; 2048];
+        let mut needed = 0;
+        let status = unsafe {
+            NtQueryKey(
+                key.0,
+                KEY_NAME_INFORMATION,
+                data.as_mut_ptr(),
+                data.len() as u32,
+                &mut needed,
+            )
+        };
+        status.ok().unwrap();
+        let size = u32::from_le_bytes(data[..4].try_into().unwrap()) as usize;
+        let (units, _) = data[4..4 + size].as_chunks::<2>();
+        units.iter().map(|pair| u16::from_le_bytes(*pair)).collect()
     }
 
     fn create(root: HKEY, path: &str) -> Key {
@@ -343,7 +492,7 @@ pub mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::testing::TestHive;
+    use super::testing::{ScratchKey, TestHive};
     use super::*;
 
     #[test]
@@ -367,6 +516,29 @@ mod tests {
         assert_eq!(subkeys(root, "SOFTWARE\\Vendor").unwrap(), ["Other"]);
     }
 
+    #[test]
+    fn a_link_below_a_key_keeps_the_whole_tree_and_the_linked_key() {
+        let scratch = ScratchKey::new();
+        scratch.create("Victim\\Child");
+        scratch.create("Mine\\Foobar\\a\\deep");
+        scratch.link("Mine\\Foobar\\z\\link", "Victim");
+        assert!(scratch.exists("Mine\\Foobar\\z\\link\\Child"));
+
+        for path in [
+            "Mine\\Foobar",
+            "Mine\\Foobar\\z\\link",
+            "Mine\\Foobar\\z\\link\\Child",
+        ] {
+            let error = delete_tree(scratch.root, path).unwrap_err();
+            assert_eq!(
+                error.raw_os_error(),
+                Some(ERROR_STOPPED_ON_SYMLINK.0 as i32),
+                "{path}"
+            );
+        }
+        assert!(scratch.exists("Victim\\Child"));
+        assert!(scratch.exists("Mine\\Foobar\\a\\deep"));
+    }
     #[test]
     fn empty_or_cut_names_are_never_addressed() {
         let hive = TestHive::new();

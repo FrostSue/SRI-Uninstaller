@@ -98,14 +98,7 @@ fn verify(hives: &Hives, guard: &Guard, target: &Target) -> AppResult<Target> {
         }
         Target::Key { hive, path } => {
             guard.check_key(path)?;
-            let root = hives.root(*hive);
-            let prefixes = path.match_indices('\\').map(|(index, _)| &path[..index]);
-            for prefix in prefixes.skip(1).chain([path.as_str()]) {
-                if registry::is_link(root, prefix)? {
-                    return Err(AppError::protected(format!("{prefix} is a link")));
-                }
-            }
-            guard.check_subkeys(path, &registry::subkeys(root, path)?)?;
+            guard.check_contents(path, &registry::descendants(hives.root(*hive), path)?)?;
             Ok(target.clone())
         }
         Target::Value { hive, key, name } => {
@@ -530,6 +523,22 @@ mod tests {
             .unwrap();
         assert_eq!(code(pc.delete(&removed, &target)), ErrorCode::InUse);
         assert!(data.exists());
+    }
+
+    #[test]
+    fn a_key_with_a_link_inside_is_neither_offered_nor_deleted() {
+        let pc = Pc::new();
+        let removed = app("Foobar", "");
+        pc.hive.create(Hive::Hkcu, "SOFTWARE\\Foobar\\Settings");
+        let target = pc.scan(&removed).unwrap().remove(0);
+        pc.hive.create(Hive::Hkcu, "SOFTWARE\\Victim\\Child");
+        let link = "SOFTWARE\\Foobar\\Settings\\link";
+        pc.hive.link(Hive::Hkcu, link, "SOFTWARE\\Victim");
+
+        assert!(pc.scan(&removed).unwrap().is_empty());
+        assert_eq!(code(pc.delete(&removed, &target)), ErrorCode::Protected);
+        assert!(pc.hive.exists(Hive::Hkcu, "SOFTWARE\\Victim\\Child"));
+        assert!(pc.hive.exists(Hive::Hkcu, "SOFTWARE\\Foobar\\Settings"));
     }
 
     #[test]
