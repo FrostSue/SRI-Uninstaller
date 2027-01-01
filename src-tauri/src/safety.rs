@@ -299,7 +299,12 @@ impl ProtectedFolders {
             shared.extend(root.join("Programs").forms());
         }
         shared.extend(optional(&known.personal));
-        shared.extend([&data_roots, &users, &profile, &public].into_iter().flatten().cloned());
+        shared.extend(
+            [&data_roots, &users, &profile, &public]
+                .into_iter()
+                .flatten()
+                .cloned(),
+        );
         Ok(Self {
             sealed,
             shared,
@@ -364,8 +369,9 @@ impl<'a> Guard<'a> {
                 .collect(),
         };
         let install = removed.install_location.as_deref().and_then(install_folder);
-        guard.install = install.map(|path| path.forms()).unwrap_or_default();
-        guard.install.retain(|path| guard_allows(&guard, path));
+        let mut forms = install.map(|path| path.forms()).unwrap_or_default();
+        forms.retain(|path| guard.matches(path.leaf()) && guard.check_location(path).is_ok());
+        guard.install = forms;
         guard
     }
 
@@ -483,10 +489,6 @@ impl<'a> Guard<'a> {
     }
 }
 
-fn guard_allows(guard: &Guard, path: &LocalPath) -> bool {
-    guard.names.contains(&normalize(path.leaf())) && guard.check_location(path).is_ok()
-}
-
 fn install_folder(text: &str) -> Option<LocalPath> {
     LocalPath::parse(&expand_env(text))
 }
@@ -540,9 +542,16 @@ pub mod testing {
                 home("AppData\\LocalLow"),
                 at("ProgramData"),
             ],
-            personal: ["Desktop", "Documents", "Downloads", "Pictures", "Music", "Videos"]
-                .map(home)
-                .to_vec(),
+            personal: [
+                "Desktop",
+                "Documents",
+                "Downloads",
+                "Pictures",
+                "Music",
+                "Videos",
+            ]
+            .map(home)
+            .to_vec(),
             own: at("Program Files\\SRI Uninstaller"),
         }
     }
@@ -598,16 +607,13 @@ mod tests {
             r"C:\Foo\..",
             r"C:\.",
             r"C:\Windows.",
-            r"C:\Windows ",
+            r"C:\Windows \Foo",
             r"C:\Foo\. ",
             r"C:\Foo:stream",
             r"C:\Foo*",
             "C:\\Foo\0",
             r"%ProgramFiles%\Foo",
-        ]
-        .into_iter()
-        .filter(|path| *path != r"C:\Windows ")
-        {
+        ] {
             assert!(LocalPath::parse(path).is_none(), "{path:?}");
         }
         for (path, expected) in [
@@ -710,14 +716,30 @@ mod tests {
             ("Foobar", &[], false),
             // Equal to, containing or inside another program's folder
             (r"D:\Games\Foobar", &[at("N", r"d:\games\foobar")], false),
-            (r"D:\Games\Foobar", &[at("N", r"D:\Games\Foobar\Mod")], false),
+            (
+                r"D:\Games\Foobar",
+                &[at("N", r"D:\Games\Foobar\Mod")],
+                false,
+            ),
             (r"D:\Games\Foobar", &[at("N", r"D:\Games")], false),
             (r"D:\Games\Foobar", &[at("N", r"D:\Games\Foobar 2")], true),
-            (r"D:\Games\Foobar", &[portable(r#""D:\Games\Foobar\x.exe",0"#)], false),
-            (r"D:\Games\Foobar", &[portable(r"D:\Games\Foobar\x.ico,-5")], false),
+            (
+                r"D:\Games\Foobar",
+                &[portable(r#""D:\Games\Foobar\x.exe",0"#)],
+                false,
+            ),
+            (
+                r"D:\Games\Foobar",
+                &[portable(r"D:\Games\Foobar\x.ico,-5")],
+                false,
+            ),
             (r"C:\Program Files\Foobar", &[uninstaller], false),
             // A neighbour registered at a shared root owns nothing in particular
-            (r"C:\Program Files\Foobar", &[at("N", r"C:\Program Files")], true),
+            (
+                r"C:\Program Files\Foobar",
+                &[at("N", r"C:\Program Files")],
+                true,
+            ),
         ];
         for (install, installed, allowed) in cases {
             let guard = Guard::new(&folders, &at("Foobar", install), installed);
@@ -786,10 +808,7 @@ mod tests {
             (r"SOFTWARE\..", false),
             (r"SYSTEM\Foobar", false),
             (r"SYSTEM\CurrentControlSet", false),
-            (
-                r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
-                false,
-            ),
+            (r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run", false),
         ] {
             assert_eq!(guard.check_key(path).is_ok(), allowed, "{path:?}");
         }
@@ -798,11 +817,19 @@ mod tests {
     #[test]
     fn microsoft_is_never_a_vendor_to_look_into() {
         let folders = folders();
-        for publisher in ["Microsoft", "Microsoft Corporation", "Microsoft Corporations"] {
+        for publisher in [
+            "Microsoft",
+            "Microsoft Corporation",
+            "Microsoft Corporations",
+        ] {
             let guard = Guard::new(&folders, &app("Foobar", publisher), &[]);
             for vendor in ["Microsoft", "Microsoft Corporation", publisher] {
                 assert!(!guard.is_publisher(vendor));
-                assert!(guard.check_key(&format!("SOFTWARE\\{vendor}\\Foobar")).is_err());
+                assert!(
+                    guard
+                        .check_key(&format!("SOFTWARE\\{vendor}\\Foobar"))
+                        .is_err()
+                );
                 assert!(guard.check_key(&format!("SOFTWARE\\{vendor}")).is_err());
             }
         }
@@ -845,7 +872,12 @@ mod tests {
             (run, "Foo", None, false),
             (run, "", own, false),
             (run, "Tray", Some(r"C:\Program Files\Foobar2\x.exe"), false),
-            (run, "Tray", Some(r"C:\Program Files\Foobar\..\x.exe"), false),
+            (
+                run,
+                "Tray",
+                Some(r"C:\Program Files\Foobar\..\x.exe"),
+                false,
+            ),
             (r"SOFTWARE\Foobar", "Foobar", own, false),
             (RUN_KEYS[1].1, "Foobar", own, false),
         ] {
@@ -911,8 +943,16 @@ mod tests {
         let real = real.to_str().unwrap();
         let removed = at("Foobar", real);
         let path = resolve_target(&local(real)).unwrap();
-        assert!(Guard::new(&folders, &removed, &[]).check_path(&path).is_ok());
+        assert!(
+            Guard::new(&folders, &removed, &[])
+                .check_path(&path)
+                .is_ok()
+        );
         let other = at("Neighbour", link.to_str().unwrap());
-        assert!(Guard::new(&folders, &removed, &[other]).check_path(&path).is_err());
+        assert!(
+            Guard::new(&folders, &removed, &[other])
+                .check_path(&path)
+                .is_err()
+        );
     }
 }
