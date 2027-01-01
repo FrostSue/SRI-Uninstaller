@@ -34,7 +34,10 @@ An open source Windows uninstaller that runs a program's own uninstaller, then l
 ### Current limits
 
 - Items that need administrator rights can only be deleted when SRI runs as administrator. Restarting it as administrator loses the current leftover list, so start it that way if you expect machine-wide leftovers.
-- Uninstallers that need administrator rights cannot be started unless SRI runs as administrator.
+- Uninstallers that need administrator rights cannot be started unless SRI runs as administrator. SRI offers the restart when Windows refuses to start one.
+- Inside a publisher's folder or key, only the full program name is matched. `Google\Chrome` is not found for "Google Chrome".
+- If a program is named like its publisher, such as "Discord" by "Discord Inc.", only its registered install folder is offered.
+- A folder or key that contains anything named after an installed program is not offered, even if that is only a bundled copy.
 - Some MSI programs register a command that opens repair or change options instead of uninstalling.
 - Services, scheduled tasks, shortcuts and file associations are not scanned.
 - Microsoft Store apps are not listed.
@@ -96,7 +99,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-The tests use only temporary folders and private registry files. They do not change your programs or your registry. CI runs the same checks on every pull request and every push to `main`.
+The tests use only temporary folders, private registry files and one uniquely named key under `HKEY_CURRENT_USER\Software`, which they remove again. They do not change your programs or their settings. CI runs the same checks on every pull request and every push to `main`.
 
 ### Structure
 
