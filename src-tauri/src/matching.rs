@@ -185,13 +185,36 @@ fn starts_like_version(word: &str) -> bool {
         .starts_with(|c: char| c.is_ascii_digit())
 }
 
-/// The name as shown, and the name without a trailing version and architecture.
+/// A language tag such as "en-US", or a bare "de" as in "Mozilla Firefox (x64 de)".
+fn is_locale(word: &str) -> bool {
+    let is_language = |text: &str| text.chars().all(|c| c.is_ascii_lowercase());
+    match word.split_once('-') {
+        Some((language, region)) => {
+            matches!(language.len(), 2 | 3)
+                && is_language(language)
+                && region.len() == 2
+                && region.chars().all(|c| c.is_ascii_alphanumeric())
+        }
+        None => word.len() == 2 && is_language(word),
+    }
+}
+
+/// The name as shown, and the name without a trailing version, architecture and language.
 fn own_names(app: &AppInfo) -> HashSet<String> {
     let mut words = words(&app.name);
     let mut dropped_version = false;
+    let is_version_word =
+        |word: &str| is_dotted_version(word) || app.version.as_deref() == Some(word);
+    // Elsewhere a short word may be part of the name.
+    if let [_, .., before, last] = words[..]
+        && is_locale(last)
+        && (is_architecture(before) || is_version_word(before))
+    {
+        words.pop();
+    }
     while words.len() > 1 {
         let last = words[words.len() - 1];
-        let is_version = is_dotted_version(last) || app.version.as_deref() == Some(last);
+        let is_version = is_version_word(last);
         let is_label =
             dropped_version && matches!(normalize(last).as_str(), "version" | "ver" | "v" | "");
         if !(is_version || is_architecture(last) || is_label) {
@@ -355,6 +378,18 @@ mod tests {
                 &["foobar", "foobarversion123"],
             ),
             ("Photoshop 2024", "Adobe Inc.", &["photoshop2024"]),
+            (
+                "Mozilla Firefox (x64 en-US)",
+                "Mozilla",
+                &["mozillafirefox", "mozillafirefoxx64enus"],
+            ),
+            (
+                "Mozilla Firefox 115.2 (x64 tr)",
+                "Mozilla",
+                &["mozillafirefox", "mozillafirefox1152x64tr"],
+            ),
+            ("Foobar en-US", "", &["foobarenus"]),
+            ("Foobar x64 HD", "", &["foobarx64hd"]),
             ("Discord", "Discord Inc.", &["discord"]),
             // Too short
             ("Git", "The Git Development Community", &[]),
