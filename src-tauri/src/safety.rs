@@ -453,7 +453,7 @@ impl<'a> Guard<'a> {
         }
     }
 
-    /// Refuses a key that also holds data of an installed program.
+    /// Refuses a folder or key if anything inside is named after an installed program.
     pub fn check_contents(&self, path: &str, names: &[String]) -> AppResult<()> {
         if names
             .iter()
