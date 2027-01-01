@@ -1,5 +1,9 @@
+mod error;
 mod icons;
+mod registry;
 mod scanner;
+#[cfg(test)]
+mod testing;
 
 use scanner::{AppInfo, scan_installed_apps};
 use serde::{Deserialize, Serialize};
