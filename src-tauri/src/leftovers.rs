@@ -87,6 +87,7 @@ fn verify(hives: &Hives, guard: &Guard, target: &Target) -> AppResult<Target> {
             guard.check_path(&real)?;
             let is_folder = fs::symlink_metadata(real.to_path_buf())?.is_dir();
             let verified = if is_folder {
+                guard.check_contents(&real.to_string(), &folder_contents(&real)?)?;
                 Target::Folder(real)
             } else {
                 Target::File(real)
@@ -181,6 +182,27 @@ fn children(folder: &LocalPath) -> Vec<(String, bool)> {
             (kind.is_dir() || kind.is_file()).then_some((name, kind.is_dir()))
         })
         .collect()
+}
+
+/// Names of everything below a folder, without following links. Fails if a part is unreadable.
+fn folder_contents(folder: &LocalPath) -> AppResult<Vec<String>> {
+    let unknown = |e: std::io::Error| match AppError::from(e) {
+        // "Not found" means gone to the callers, but here it means the folder is not fully known.
+        e if e.code == ErrorCode::NotFound => AppError::other(e.message),
+        e => e,
+    };
+    let mut names = Vec::new();
+    let mut pending = vec![folder.to_path_buf()];
+    while let Some(folder) = pending.pop() {
+        for entry in fs::read_dir(folder).map_err(unknown)? {
+            let entry = entry.map_err(unknown)?;
+            if entry.file_type().map_err(unknown)?.is_dir() {
+                pending.push(entry.path());
+            }
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    Ok(names)
 }
 
 /// A missing key has no children. Any other failure would make the scan look clean.
@@ -442,6 +464,28 @@ mod tests {
             );
             pc.install(AppSource::Hkcu, "New", &[("Publisher", "Logitech")]);
             assert!(pc.scan(&removed).unwrap().is_empty(), "{publisher}");
+        }
+    }
+
+    #[test]
+    fn data_of_an_installed_program_inside_a_leftover_protects_it() {
+        for inner in ["Barbaz", "Products\\Barbaz"] {
+            let pc = Pc::new();
+            let removed = app("Foobar", "");
+            let data = pc.folder("Users\\me\\AppData\\Roaming\\Foobar");
+            pc.hive.create(Hive::Hklm, "SOFTWARE\\Foobar");
+            let targets = pc.scan(&removed).unwrap();
+            assert_eq!(targets.len(), 2);
+
+            pc.folder(&format!("Users\\me\\AppData\\Roaming\\Foobar\\{inner}"));
+            pc.hive
+                .create(Hive::Hklm, &format!("SOFTWARE\\Foobar\\{inner}"));
+            pc.install(AppSource::Hkcu, "B", &[("DisplayName", "Barbaz 2.0")]);
+            assert!(pc.scan(&removed).unwrap().is_empty(), "{inner}");
+            for target in targets {
+                assert_eq!(code(pc.delete(&removed, &target)), ErrorCode::Protected);
+            }
+            assert!(data.join(inner).join("data.txt").exists());
         }
     }
 
