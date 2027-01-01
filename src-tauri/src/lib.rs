@@ -1,5 +1,6 @@
 mod error;
 mod icons;
+mod matching;
 mod registry;
 mod scanner;
 #[cfg(test)]
