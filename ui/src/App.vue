@@ -1,4 +1,4 @@
-﻿<script setup lang="ts">
+<script setup lang="ts">
 import { ref, onMounted, computed, reactive } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 
@@ -64,11 +64,6 @@ const leftovers = ref<LeftoverItem[]>([])
 const leftoverState = ref<'idle' | 'scanning' | 'done'>('idle')
 const deletingPaths = ref<string[]>([])
 const selectedLeftovers = ref<Set<string>>(new Set())
-
-// Snapshot state (auto-taken before uninstall, never shown to user)
-interface SnapshotStatus { taken: boolean; reg_count: number; fs_count: number }
-const snapshot = ref<SnapshotStatus | null>(null)
-const snapshotScanDone = ref(false)
 
 // ── Lazy-load icon directive ─────────────────────────────────────────────────
 const vVisible = {
@@ -159,7 +154,6 @@ async function loadApps() {
   uninstalledApp.value = null
   leftovers.value = []
   leftoverState.value = 'idle'
-  snapshot.value = null
   Object.keys(iconCache).forEach(k => delete iconCache[k])
   try {
     apps.value = await invoke<AppInfo[]>('get_installed_apps')
@@ -182,7 +176,6 @@ async function maybeLoadIcon(app: AppInfo) {
 }
 
 async function selectApp(app: AppInfo) {
-  snapshot.value = null
   selected.value = app
   if (app.id in iconCache) {
     selectedIcon.value = iconCache[app.id]
@@ -202,8 +195,6 @@ async function selectApp(app: AppInfo) {
 async function doUninstall(quiet: boolean) {
   if (!selected.value?.uninstall_string) return
   const app = selected.value
-  // Auto-snapshot silently before confirming — cheap, happens in background
-  invoke<SnapshotStatus>('take_snapshot').then(s => { snapshot.value = s }).catch(() => {})
   const label = quiet && app.quiet_uninstall_string ? 'Silent uninstall' : 'Uninstall'
   const platformNote = app.category === 'Steam'
     ? ' Steam will open its own uninstall dialog.'
@@ -243,29 +234,14 @@ async function doUninstall(quiet: boolean) {
 async function scanLeftovers() {
   if (!uninstalledApp.value) return
   leftoverState.value = 'scanning'
-  snapshotScanDone.value = false
   try {
     const app = uninstalledApp.value
-    // Run rule-based scan and snapshot diff in parallel
-    const [ruleItems, diffItems] = await Promise.all([
-      invoke<LeftoverItem[]>('scan_leftovers', {
-        appId: app.id,
-        appName: app.name,
-        installLocation: app.install_location,
-        publisher: app.publisher,
-      }),
-      snapshot.value
-        ? invoke<LeftoverItem[]>('diff_snapshot', { appName: app.name, publisher: app.publisher })
-        : Promise.resolve([] as LeftoverItem[]),
-    ])
-    // Merge, deduplicating by path
-    const seen = new Set<string>()
-    const merged: LeftoverItem[] = []
-    for (const item of [...ruleItems, ...diffItems]) {
-      if (!seen.has(item.path)) { seen.add(item.path); merged.push(item) }
-    }
-    leftovers.value = merged
-    snapshotScanDone.value = !!snapshot.value
+    leftovers.value = await invoke<LeftoverItem[]>('scan_leftovers', {
+      appId: app.id,
+      appName: app.name,
+      installLocation: app.install_location,
+      publisher: app.publisher,
+    })
   } catch (e) { console.error(e) }
   leftoverState.value = 'done'
 }
@@ -327,8 +303,6 @@ function dismissLeftover() {
   leftovers.value = []
   leftoverState.value = 'idle'
   selectedLeftovers.value = new Set()
-  snapshot.value = null
-  snapshotScanDone.value = false
 }
 
 onMounted(loadApps)
@@ -419,16 +393,12 @@ onMounted(loadApps)
             <div class="lo-actions">
               <button v-if="leftoverState === 'idle'" @click="scanLeftovers" class="btn-scan">
                 Scan for leftovers
-                <span v-if="snapshot" class="scan-snap-badge" title="Snapshot available — diff will run automatically">+ snapshot</span>
               </button>
               <span v-else-if="leftoverState === 'scanning'" class="lo-status">
-                Scanning{{ snapshot ? ' + comparing snapshot' : '' }}…
+                Scanning…
               </span>
               <span v-else-if="leftoverState === 'done' && leftovers.length === 0" class="lo-status lo-clean">
-                ✓ No leftovers found{{ snapshotScanDone ? ' (rule-based + snapshot diff)' : '' }}
-              </span>
-              <span v-if="leftoverState === 'done' && snapshotScanDone && leftovers.length > 0" class="scan-method-hint">
-                rule-based + snapshot diff
+                ✓ No leftovers found
               </span>
             </div>
             <button @click="dismissLeftover" class="btn-dismiss" title="Dismiss">×</button>
@@ -998,28 +968,6 @@ body {
   background: var(--bg3);
   border-left: 2px solid var(--border2);
   border-radius: 3px;
-}
-
-/* ── Scan method indicators ──────────────────────────── */
-.scan-snap-badge {
-  display: inline-flex;
-  align-items: center;
-  margin-left: 6px;
-  padding: 1px 6px;
-  background: #0a1a2a;
-  border: 1px solid #1a4a7a;
-  border-radius: 10px;
-  color: var(--accent);
-  font-size: 10px;
-  font-weight: 600;
-  letter-spacing: .2px;
-  vertical-align: middle;
-}
-
-.scan-method-hint {
-  font-size: 11px;
-  color: var(--accent);
-  opacity: .7;
 }
 
 .btn-row { display: flex; gap: 8px; }
