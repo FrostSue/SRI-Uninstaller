@@ -1,39 +1,11 @@
 <script setup lang="ts">
 import { ref, onMounted, computed, reactive } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
-
-interface AppInfo {
-  id: string
-  name: string
-  version: string | null
-  publisher: string | null
-  install_location: string | null
-  install_date: string | null
-  uninstall_string: string | null
-  quiet_uninstall_string: string | null
-  estimated_size_kb: number | null
-  source: 'HklmX64' | 'HklmX86' | 'Hkcu'
-  category: 'Regular' | 'System' | 'Steam' | 'Epic'
-  icon_path: string | null
-}
-
-interface LeftoverItem {
-  id: number
-  kind: 'folder' | 'file' | 'registry_key' | 'registry_value'
-  path: string
-  description: string
-}
-
-interface AppError {
-  code: 'StillInstalled' | 'Protected' | 'AccessDenied' | 'InUse' | 'NotFound' | 'Stale' | 'Other'
-  message: string
-}
-
-function toAppError(e: unknown): AppError {
-  return typeof e === 'object' && e !== null && 'code' in e
-    ? e as AppError
-    : { code: 'Other', message: String(e) }
-}
+import { toAppError, uid, type AppInfo } from './backend'
+import { useDialog } from './composables/useDialog'
+import { useUninstallSession } from './composables/useUninstallSession'
+import ConfirmDialog from './components/ConfirmDialog.vue'
+import LeftoverPanel from './components/LeftoverPanel.vue'
 
 const apps = ref<AppInfo[]>([])
 const loading = ref(false)
@@ -42,38 +14,18 @@ const search = ref('')
 const selected = ref<AppInfo | null>(null)
 const selectedIcon = ref<string | null>(null)
 const activeTab = ref<'apps' | 'system' | 'all'>('apps')
-const uninstalling = ref(false)
 const sortBy  = ref<'name' | 'size'>('name')
 const sortDir = ref<'asc' | 'desc'>('asc')
 
 // Icon cache: undefined = not loaded, null = loaded but no icon, string = icon data URL
 const iconCache = reactive<Record<string, string | null>>({})
 
-// Custom modal state
-const modal = ref<{
-  title: string
-  message: string
-  confirmLabel: string
-  danger: boolean
-  resolve: ((ok: boolean) => void) | null
-} | null>(null)
-
-function showConfirm(title: string, message: string, confirmLabel = 'OK', danger = false): Promise<boolean> {
-  return new Promise(resolve => {
-    modal.value = { title, message, confirmLabel, danger, resolve }
-  })
-}
-function modalAnswer(ok: boolean) {
-  modal.value?.resolve?.(ok)
-  modal.value = null
-}
-
-// Leftover scanner state
-const uninstalledApp = ref<AppInfo | null>(null)
-const leftovers = ref<LeftoverItem[]>([])
-const leftoverState = ref<'idle' | 'scanning' | 'done'>('idle')
-const deletingIds = ref<number[]>([])
-const selectedLeftovers = ref<Set<number>>(new Set())
+const { dialog, ask, answer } = useDialog()
+const session = useUninstallSession(ask, removed => {
+  apps.value = apps.value.filter(a => uid(a) !== uid(removed))
+  if (isSelected(removed)) clearSelection()
+})
+const { app: uninstalledApp, state, starting, busy, leftovers } = session
 
 // ── Lazy-load icon directive ─────────────────────────────────────────────────
 const vVisible = {
@@ -91,12 +43,12 @@ const vVisible = {
   },
 }
 
-// The registry key name alone is not unique: the same id can exist in several sources.
-function uid(app: AppInfo): string {
-  return `${app.source}:${app.id}`
-}
 function isSelected(app: AppInfo): boolean {
   return selected.value !== null && uid(selected.value) === uid(app)
+}
+function clearSelection() {
+  selected.value = null
+  selectedIcon.value = null
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
@@ -167,11 +119,7 @@ function toggleSort(by: 'name' | 'size') {
 async function loadApps() {
   loading.value = true
   error.value = null
-  selected.value = null
-  selectedIcon.value = null
-  uninstalledApp.value = null
-  leftovers.value = []
-  leftoverState.value = 'idle'
+  clearSelection()
   Object.keys(iconCache).forEach(k => delete iconCache[k])
   try {
     apps.value = await invoke<AppInfo[]>('get_installed_apps')
@@ -213,123 +161,18 @@ async function selectApp(app: AppInfo) {
 async function doUninstall(quiet: boolean) {
   if (!selected.value?.uninstall_string) return
   const app = selected.value
-  const label = quiet && app.quiet_uninstall_string ? 'Silent uninstall' : 'Uninstall'
-  const platformNote = app.category === 'Steam'
-    ? ' Steam will open its own uninstall dialog.'
-    : app.category === 'Epic'
-    ? ' Epic Games Launcher will open its own uninstall dialog.'
-    : ''
-  const note = quiet && app.quiet_uninstall_string
+  const silent = quiet && !!app.quiet_uninstall_string
+  const label = silent ? 'Silent uninstall' : 'Uninstall'
+  let message = silent
     ? 'The uninstaller will run silently in the background.'
-    : `The uninstaller window may appear.${platformNote}`
-  const ok = await showConfirm(
-    `${label} "${app.name}"?`,
-    note,
-    label,
-    true,
-  )
-  if (!ok) return
-  uninstalling.value = true
-  try {
-    await invoke('run_uninstall', {
-      source: app.source,
-      id: app.id,
-      useQuiet: quiet,
-    })
-    uninstalledApp.value = { ...app }
-    selected.value = null
-    selectedIcon.value = null
-    leftoverState.value = 'idle'
-    leftovers.value = []
-    selectedLeftovers.value = new Set()
-  } catch (e) {
-    await showConfirm('Uninstall Failed', toAppError(e).message, 'OK', false)
-  } finally {
-    uninstalling.value = false
+    : 'The uninstaller window may appear.'
+  if (!silent && app.category === 'Steam') message += ' Steam will open its own uninstall dialog.'
+  if (!silent && app.category === 'Epic') message += ' Epic Games Launcher will open its own uninstall dialog.'
+  if (uninstalledApp.value && (state.value === 'removed' || leftovers.value.length > 0)) {
+    message += `\n\nThe unfinished cleanup of ${uninstalledApp.value.name} will be closed, and you cannot get it back.`
   }
-}
-
-async function scanLeftovers() {
-  if (!uninstalledApp.value) return
-  const app = uninstalledApp.value
-  leftoverState.value = 'scanning'
-  leftovers.value = []
-  selectedLeftovers.value = new Set()
-  try {
-    const found = await invoke<LeftoverItem[]>('scan_leftovers', { source: app.source, id: app.id })
-    if (uninstalledApp.value !== app) return
-    leftovers.value = found
-    leftoverState.value = 'done'
-    // The scan only succeeds once the program's own registry entry is gone.
-    apps.value = apps.value.filter(a => uid(a) !== uid(app))
-  } catch (e) {
-    if (uninstalledApp.value !== app) return
-    leftoverState.value = 'idle'
-    const err = toAppError(e)
-    const message = err.code === 'StillInstalled'
-      ? `"${app.name}" is still installed. Finish its uninstaller, then scan again.`
-      : err.message
-    await showConfirm('Cannot scan for leftovers', message, 'OK', false)
-  }
-}
-
-async function deleteLeftover(item: LeftoverItem) {
-  deletingIds.value = [...deletingIds.value, item.id]
-  try {
-    await invoke('delete_leftover', { itemId: item.id })
-    leftovers.value = leftovers.value.filter(l => l.id !== item.id)
-  } catch (e) {
-    const err = toAppError(e)
-    if (err.code === 'AccessDenied') {
-      const restart = await showConfirm(
-        'Administrator Required',
-        'Deleting this item requires running as Administrator.\n\nRestart the app as Administrator?',
-        'Restart as Admin',
-        false,
-      )
-      if (restart) {
-        try {
-          await invoke('restart_as_admin')
-        } catch (e) {
-          await showConfirm('Restart failed', toAppError(e).message, 'OK', false)
-        }
-      }
-    } else {
-      await showConfirm('Failed to delete', err.message, 'OK', false)
-    }
-  } finally {
-    deletingIds.value = deletingIds.value.filter(id => id !== item.id)
-  }
-}
-
-function toggleLeftover(id: number) {
-  const s = new Set(selectedLeftovers.value)
-  if (s.has(id)) s.delete(id); else s.add(id)
-  selectedLeftovers.value = s
-}
-
-function toggleAllLeftovers() {
-  if (selectedLeftovers.value.size === leftovers.value.length) {
-    selectedLeftovers.value = new Set()
-  } else {
-    selectedLeftovers.value = new Set(leftovers.value.map(l => l.id))
-  }
-}
-
-async function deleteSelected() {
-  const toDelete = leftovers.value.filter(l => selectedLeftovers.value.has(l.id))
-  for (const item of toDelete) {
-    await deleteLeftover(item)
-  }
-  selectedLeftovers.value = new Set()
-}
-
-
-function dismissLeftover() {
-  uninstalledApp.value = null
-  leftovers.value = []
-  leftoverState.value = 'idle'
-  selectedLeftovers.value = new Set()
+  if (!await ask({ title: `${label} "${app.name}"?`, message, confirmLabel: label, danger: true })) return
+  if (await session.start(app, quiet)) clearSelection()
 }
 
 onMounted(loadApps)
@@ -413,66 +256,8 @@ onMounted(loadApps)
       <!-- Detail -->
       <main class="detail">
 
-        <!-- Leftover panel (shown after uninstall) -->
-        <div v-if="uninstalledApp" class="lo-panel">
-          <div class="lo-header">
-            <span class="lo-ok">{{ leftoverState === 'done' ? '✓ Removed:' : 'Uninstaller started:' }} <strong>{{ uninstalledApp.name }}</strong></span>
-            <div class="lo-actions">
-              <button v-if="leftoverState === 'idle'" @click="scanLeftovers" class="btn-scan">
-                Scan for leftovers
-              </button>
-              <span v-else-if="leftoverState === 'scanning'" class="lo-status">
-                Scanning…
-              </span>
-              <span v-else-if="leftoverState === 'done' && leftovers.length === 0" class="lo-status lo-clean">
-                ✓ No leftovers found
-              </span>
-            </div>
-            <button @click="dismissLeftover" class="btn-dismiss" title="Dismiss">×</button>
-          </div>
-
-          <div v-if="leftoverState === 'done' && leftovers.length > 0" class="lo-results">
-            <div class="lo-toolbar">
-              <label class="lo-select-all">
-                <input
-                  type="checkbox"
-                  :checked="selectedLeftovers.size === leftovers.length && leftovers.length > 0"
-                  :indeterminate="selectedLeftovers.size > 0 && selectedLeftovers.size < leftovers.length"
-                  @change="toggleAllLeftovers"
-                />
-                Select All ({{ selectedLeftovers.size }} / {{ leftovers.length }})
-              </label>
-              <button
-                class="btn-lo-del-sel"
-                :disabled="selectedLeftovers.size === 0 || deletingIds.length > 0"
-                @click="deleteSelected"
-              >
-                {{ deletingIds.length > 0 ? 'Deleting…' : `Delete Selected (${selectedLeftovers.size})` }}
-              </button>
-            </div>
-            <ul class="lo-list">
-              <li v-for="item in leftovers" :key="item.id" class="lo-item" :class="{ selected: selectedLeftovers.has(item.id) }">
-                <input
-                  type="checkbox"
-                  class="lo-check"
-                  :checked="selectedLeftovers.has(item.id)"
-                  :disabled="deletingIds.includes(item.id)"
-                  @change="toggleLeftover(item.id)"
-                />
-                <span class="lo-kind" :class="item.kind">{{ item.kind.replace('_', ' ') }}</span>
-                <div class="lo-info">
-                  <span class="lo-desc">{{ item.description }}</span>
-                  <span class="lo-path">{{ item.path }}</span>
-                </div>
-                <button
-                  class="btn-lo-del"
-                  :disabled="deletingIds.includes(item.id)"
-                  @click="deleteLeftover(item)"
-                >{{ deletingIds.includes(item.id) ? '…' : 'Delete' }}</button>
-              </li>
-            </ul>
-          </div>
-        </div>
+        <!-- Shown from the start of an uninstaller until its cleanup is dismissed -->
+        <LeftoverPanel :session="session" />
 
         <!-- Empty state -->
         <div v-if="!selected" class="empty" :class="{ shifted: !!uninstalledApp }">
@@ -546,13 +331,13 @@ onMounted(loadApps)
             <div class="btn-row">
               <button
                 class="btn-uninstall"
-                :disabled="!selected.uninstall_string || uninstalling"
+                :disabled="!selected.uninstall_string || busy"
                 @click="doUninstall(false)"
-              >{{ uninstalling ? 'Starting…' : 'Uninstall' }}</button>
+              >{{ starting ? 'Starting…' : 'Uninstall' }}</button>
               <button
                 v-if="selected.quiet_uninstall_string"
                 class="btn-silent"
-                :disabled="uninstalling"
+                :disabled="busy"
                 @click="doUninstall(true)"
               >Silent Uninstall</button>
             </div>
@@ -566,22 +351,7 @@ onMounted(loadApps)
       </main>
     </div>
 
-    <!-- Custom confirm modal -->
-    <Teleport to="body">
-      <div v-if="modal" class="modal-overlay" @click.self="modalAnswer(false)">
-        <div class="modal-box">
-          <p class="modal-title">{{ modal.title }}</p>
-          <p class="modal-msg">{{ modal.message }}</p>
-          <div class="modal-actions">
-            <button class="modal-cancel" @click="modalAnswer(false)">Cancel</button>
-            <button
-              :class="['modal-confirm', modal.danger ? 'danger' : '']"
-              @click="modalAnswer(true)"
-            >{{ modal.confirmLabel }}</button>
-          </div>
-        </div>
-      </div>
-    </Teleport>
+    <ConfirmDialog v-if="dialog" :key="dialog.key" :options="dialog" @answer="answer" />
   </div>
 </template>
 
@@ -657,20 +427,6 @@ body {
   text-align: center;
 }
 .tab.active .tab-cnt { background: #2a4a6a; color: var(--accent); }
-
-.refresh {
-  margin-left: auto;
-  display: flex; align-items: center; justify-content: center;
-  width: 28px; height: 28px;
-  background: none;
-  border: 1px solid var(--border2);
-  border-radius: 5px;
-  color: var(--text2);
-  cursor: pointer;
-  transition: background .15s, color .15s;
-}
-.refresh:hover { background: var(--bg3); color: var(--text); }
-.refresh:disabled { opacity: .4; cursor: not-allowed; }
 
 /* ── Body ────────────────────────────────────────────── */
 .body { display: flex; flex: 1; overflow: hidden; }
@@ -800,143 +556,6 @@ body {
 .detail::-webkit-scrollbar { width: 5px; }
 .detail::-webkit-scrollbar-thumb { background: var(--border2); border-radius: 3px; }
 
-/* ── Leftover panel ──────────────────────────────────── */
-.lo-panel {
-  background: #0e1a0e;
-  border-bottom: 1px solid #1a3a1a;
-  flex-shrink: 0;
-}
-
-.lo-header {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 10px 16px;
-}
-
-.lo-ok { font-size: 12px; color: #4caf50; flex-shrink: 0; }
-.lo-ok strong { color: #81c784; }
-
-.lo-actions { display: flex; align-items: center; gap: 8px; flex: 1; }
-
-.lo-status { font-size: 12px; color: var(--text2); }
-.lo-status.lo-clean { color: #4caf50; }
-
-.btn-scan {
-  padding: 4px 12px;
-  background: #1a3a1a;
-  border: 1px solid #2a5a2a;
-  border-radius: 4px;
-  color: #81c784;
-  font-size: 12px;
-  cursor: pointer;
-  transition: background .15s;
-}
-.btn-scan:hover { background: #1f451f; }
-
-.btn-dismiss {
-  background: none;
-  border: none;
-  color: var(--text3);
-  font-size: 16px;
-  cursor: pointer;
-  padding: 0 4px;
-  line-height: 1;
-  flex-shrink: 0;
-}
-.btn-dismiss:hover { color: var(--text); }
-
-.lo-results { display: flex; flex-direction: column; }
-
-.lo-toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 7px 16px;
-  background: #0a1a0a;
-  border-top: 1px solid #1a3a1a;
-  gap: 12px;
-}
-
-.lo-select-all {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 12px;
-  color: var(--text2);
-  cursor: pointer;
-  user-select: none;
-}
-.lo-select-all input { cursor: pointer; accent-color: var(--accent); }
-
-.btn-lo-del-sel {
-  padding: 4px 14px;
-  background: var(--red);
-  color: #fff;
-  border: none;
-  border-radius: 4px;
-  font-size: 12px;
-  cursor: pointer;
-  flex-shrink: 0;
-}
-.btn-lo-del-sel:hover:not(:disabled) { background: var(--red2); }
-.btn-lo-del-sel:disabled { opacity: .4; cursor: not-allowed; }
-
-.lo-list { list-style: none; border-top: 1px solid #1a3a1a; }
-
-.lo-item {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  padding: 8px 16px;
-  border-bottom: 1px solid #1a3a1a;
-  transition: background .1s;
-}
-.lo-item.selected { background: rgba(75, 143, 212, .07); }
-.lo-item:last-child { border-bottom: none; }
-
-.lo-check { margin-top: 3px; cursor: pointer; accent-color: var(--accent); flex-shrink: 0; }
-
-.lo-kind {
-  flex-shrink: 0;
-  font-size: 10px;
-  font-weight: 600;
-  padding: 2px 6px;
-  border-radius: 3px;
-  margin-top: 1px;
-  text-transform: uppercase;
-  letter-spacing: .3px;
-}
-.lo-kind.registry_key,
-.lo-kind.registry_value { background: #2a1a0a; color: #d4a855; }
-.lo-kind.folder   { background: #0a1a2a; color: #5ba4d4; }
-.lo-kind.file     { background: #1a0a2a; color: #a07ad4; }
-
-.lo-info { flex: 1; min-width: 0; }
-.lo-desc { display: block; font-size: 12px; color: var(--text); }
-.lo-path {
-  display: block;
-  font-size: 11px;
-  color: var(--text3);
-  font-family: 'Cascadia Code', 'Consolas', monospace;
-  word-break: break-all;
-  margin-top: 2px;
-}
-
-.btn-lo-del {
-  flex-shrink: 0;
-  padding: 3px 10px;
-  background: #2a0a0a;
-  border: 1px solid #4a1a1a;
-  border-radius: 4px;
-  color: #e88;
-  font-size: 11px;
-  cursor: pointer;
-  transition: background .15s;
-}
-.btn-lo-del:hover:not(:disabled) { background: #3a1010; }
-.btn-lo-del:disabled { opacity: .4; cursor: not-allowed; }
-
 /* ── App card ────────────────────────────────────────── */
 .empty {
   display: flex;
@@ -1027,58 +646,4 @@ body {
 .btn-silent:disabled { opacity: .4; cursor: not-allowed; }
 
 .no-uninstall { font-size: 12px; color: var(--text3); font-style: italic; }
-
-/* ── Custom modal ─────────────────────────────────────── */
-.modal-overlay {
-  position: fixed; inset: 0;
-  background: rgba(0,0,0,.55);
-  display: flex; align-items: center; justify-content: center;
-  z-index: 999;
-}
-.modal-box {
-  background: var(--bg2);
-  border: 1px solid var(--border2);
-  border-radius: 8px;
-  padding: 24px 28px 20px;
-  min-width: 320px;
-  max-width: 440px;
-  display: flex; flex-direction: column; gap: 12px;
-  box-shadow: 0 8px 32px rgba(0,0,0,.6);
-}
-.modal-title {
-  font-size: 14px;
-  font-weight: 600;
-  color: var(--text);
-}
-.modal-msg {
-  font-size: 13px;
-  color: var(--text2);
-  line-height: 1.5;
-}
-.modal-actions {
-  display: flex; gap: 8px; justify-content: flex-end;
-  margin-top: 4px;
-}
-.modal-cancel {
-  padding: 6px 16px;
-  background: var(--bg3);
-  color: var(--text2);
-  border: 1px solid var(--border2);
-  border-radius: 5px;
-  font-size: 13px;
-  cursor: pointer;
-}
-.modal-cancel:hover { background: var(--border2); color: var(--text); }
-.modal-confirm {
-  padding: 6px 16px;
-  background: var(--accent);
-  color: #fff;
-  border: none;
-  border-radius: 5px;
-  font-size: 13px;
-  cursor: pointer;
-}
-.modal-confirm:hover { background: var(--accent2); }
-.modal-confirm.danger { background: var(--red); }
-.modal-confirm.danger:hover { background: var(--red2); }
 </style>
