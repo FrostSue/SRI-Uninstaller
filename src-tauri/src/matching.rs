@@ -47,6 +47,8 @@ const GENERIC: &[&str] = &[
     "installer",
     "intel",
     "java",
+    "javasoft",
+    "khronos",
     "launcher",
     "lenovo",
     "local",
@@ -56,6 +58,7 @@ const GENERIC: &[&str] = &[
     "microsoft",
     "microsoftcorporation",
     "mozilla",
+    "mozillaplugins",
     "music",
     "network",
     "nvidia",
@@ -74,6 +77,7 @@ const GENERIC: &[&str] = &[
     "programfiles",
     "programs",
     "publishers",
+    "python",
     "registeredapplications",
     "roaming",
     "runtime",
@@ -135,6 +139,11 @@ const COMPANY_WORDS: &[&str] = &[
     "team",
 ];
 
+/// Trailing words that tell editions of one program apart, as in "Cursor (User)".
+const EDITION_WORDS: &[&str] = &[
+    "all", "edition", "machine", "per", "peruser", "system", "user", "users", "version", "wide",
+];
+
 const ARCHITECTURES: &[&str] = &[
     "x64", "x86", "x8664", "amd64", "arm64", "win32", "win64", "64bit", "32bit",
 ];
@@ -194,18 +203,73 @@ fn own_names(app: &AppInfo) -> HashSet<String> {
     HashSet::from([normalize(&app.name), normalize(&words.concat())])
 }
 
+/// The name without its leading publisher words ("Google Chrome" by "Google LLC" -> "Chrome").
+fn without_publisher(app: &AppInfo) -> Option<&str> {
+    let publishers = publisher_names(app.publisher.as_deref()?);
+    separators(&app.name)
+        .filter(|&end| publishers.contains(&normalize(&app.name[..end])))
+        .last()
+        .map(|end| &app.name[end..])
+}
+
 /// Every name another installed program may be known by. Wider than `own_names` on purpose:
-/// "Python 3.11.2 Core Interpreter" also claims "Python".
+/// "Python 3.11.2 Core Interpreter" also claims "Python", and "Cursor (User)" claims "Cursor".
 pub fn claimed_names(app: &AppInfo) -> HashSet<String> {
     let mut names = own_names(app);
-    let words = words(&app.name);
-    let base = words
-        .iter()
-        .skip(1)
-        .position(|word| starts_like_version(word) || is_architecture(word))
-        .map_or(words.len(), |index| index + 1);
-    names.insert(normalize(&words[..base].concat()));
+    let mut depth = 0;
+    let unbracketed: String = app
+        .name
+        .chars()
+        .filter(|c| {
+            let inside = depth > 0;
+            match c {
+                '(' | '[' => depth += 1,
+                ')' | ']' if inside => depth -= 1,
+                _ => return !inside,
+            }
+            false
+        })
+        .collect();
+    let short = without_publisher(app);
+    for name in [Some(app.name.as_str()), Some(&unbracketed), short] {
+        let words = words(name.unwrap_or_default());
+        let base = words
+            .iter()
+            .skip(1)
+            .position(|word| starts_like_version(word) || is_architecture(word))
+            .map_or(words.len(), |index| index + 1);
+        let mut words = &words[..base];
+        names.insert(normalize(&words.concat()));
+        while let [rest @ .., last] = words
+            && !rest.is_empty()
+            && last
+                .split('-')
+                .all(|part| part.is_empty() || EDITION_WORDS.contains(&normalize(part).as_str()))
+        {
+            words = rest;
+        }
+        names.insert(normalize(&words.concat()));
+    }
+    if let Some(short) = short.map(normalize).filter(|short| is_generic(short)) {
+        names.remove(&short);
+    }
+    names.remove("");
     names
+}
+
+/// Positions in `text` where a word may end.
+fn separators(text: &str) -> impl Iterator<Item = usize> {
+    text.char_indices()
+        .filter(|(_, c)| !c.is_alphanumeric() && !matches!(c, '+' | '#'))
+        .map(|(index, _)| index)
+}
+
+/// The normalized text of every run of leading words: "Foo Bar 2" -> foo, foobar, foobar2.
+fn leading_names(text: &str) -> HashSet<String> {
+    separators(text)
+        .chain([text.len()])
+        .map(|end| normalize(&text[..end]))
+        .collect()
 }
 
 /// The publisher as written, and without its company form ("Discord Inc." -> "discord").
@@ -225,6 +289,13 @@ pub fn usable_names(app: &AppInfo, installed: &[AppInfo]) -> HashSet<String> {
     let mut taken: HashSet<String> = HashSet::from([own_publisher]);
     for other in installed {
         taken.extend(claimed_names(other));
+        // "Python Launcher" keeps its data below "Python", so the shorter name is not free.
+        taken.extend(leading_names(&other.name));
+        taken.extend(
+            without_publisher(other)
+                .map(leading_names)
+                .unwrap_or_default(),
+        );
         if let Some(publisher) = &other.publisher {
             taken.extend(publisher_names(publisher));
         }
@@ -327,17 +398,44 @@ mod tests {
                 ),
                 &["python312164bit"],
             ),
+            (
+                "Python 3.12.1 (64-bit)",
+                ("Anaconda3 2023.09-0 (Python 3.11.5 64-bit)", "Anaconda"),
+                &["python312164bit"],
+            ),
             // Name of another program's publisher
             ("Discord", ("Discord PTB", "Discord Inc."), &[]),
             ("Valve", ("Steam", "Valve Corporation"), &[]),
             // Unrelated names sharing a prefix or a part
             ("Logitech G HUB", ("Git", ""), &["logitechghub"]),
-            ("Foobar", ("Foobar Studio", "Acme"), &["foobar"]),
+            ("Foobar", ("Foobarista", "Acme"), &["foobar"]),
+            // Another edition or a companion of the same product
+            ("Cursor", ("Cursor (User)", "Anysphere"), &[]),
+            ("Cursor", ("Cursor - per-user", "Anysphere"), &[]),
+            ("Foobar", ("Foobar Studio", "Acme"), &[]),
+            ("Foobar Studio", ("Foobar", "Acme"), &["foobarstudio"]),
+            ("Firefox", ("Mozilla Firefox ESR", "Mozilla"), &[]),
         ];
         for (name, (other, publisher), expected) in cases {
             let names = sorted(usable_names(&app(name, ""), &[app(other, publisher)]));
             assert_eq!(names, *expected, "{name:?} next to {other:?}");
         }
+    }
+
+    #[test]
+    fn claimed_names_cover_editions_and_short_names() {
+        for (name, publisher, claimed) in [
+            ("Cursor (User)", "Anysphere", "cursor"),
+            ("Cursor [all users] 1.2", "Anysphere", "cursor"),
+            ("Cursor per-user", "Anysphere", "cursor"),
+            ("Cursor System 1.2.3", "Anysphere", "cursor"),
+            ("Google Chrome", "Google LLC", "chrome"),
+        ] {
+            let names = claimed_names(&app(name, publisher));
+            assert!(names.contains(claimed), "{name:?}: {names:?}");
+        }
+        assert!(!claimed_names(&app("Google Update", "Google LLC")).contains("update"));
+        assert!(claimed_names(&app("...", "")).is_empty());
     }
 
     #[test]
