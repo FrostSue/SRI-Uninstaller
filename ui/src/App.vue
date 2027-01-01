@@ -81,6 +81,14 @@ const vVisible = {
   },
 }
 
+// The registry key name alone is not unique: the same id can exist in several sources.
+function uid(app: AppInfo): string {
+  return `${app.source}:${app.id}`
+}
+function isSelected(app: AppInfo): boolean {
+  return selected.value !== null && uid(selected.value) === uid(app)
+}
+
 // ── Helpers ──────────────────────────────────────────────────────────────────
 const BADGE_COLORS = [
   '#3b6ea5', '#5a7a3a', '#7a3a5a', '#3a7a7a',
@@ -165,30 +173,30 @@ async function loadApps() {
 }
 
 async function maybeLoadIcon(app: AppInfo) {
-  if (app.id in iconCache) return
-  iconCache[app.id] = null
+  if (uid(app) in iconCache) return
+  iconCache[uid(app)] = null
   if (!app.icon_path) return
   try {
     const icon = await invoke<string | null>('get_icon_data', { iconPath: app.icon_path })
-    iconCache[app.id] = icon
-    if (selected.value?.id === app.id) selectedIcon.value = icon
+    iconCache[uid(app)] = icon
+    if (isSelected(app)) selectedIcon.value = icon
   } catch { /* keep null */ }
 }
 
 async function selectApp(app: AppInfo) {
   selected.value = app
-  if (app.id in iconCache) {
-    selectedIcon.value = iconCache[app.id]
+  if (uid(app) in iconCache) {
+    selectedIcon.value = iconCache[uid(app)]
     return
   }
   selectedIcon.value = null
-  if (!app.icon_path) { iconCache[app.id] = null; return }
+  if (!app.icon_path) { iconCache[uid(app)] = null; return }
   try {
     const icon = await invoke<string | null>('get_icon_data', { iconPath: app.icon_path })
-    iconCache[app.id] = icon
-    if (selected.value?.id === app.id) selectedIcon.value = icon
+    iconCache[uid(app)] = icon
+    if (isSelected(app)) selectedIcon.value = icon
   } catch {
-    iconCache[app.id] = null
+    iconCache[uid(app)] = null
   }
 }
 
@@ -219,7 +227,7 @@ async function doUninstall(quiet: boolean) {
       useQuiet: quiet,
     })
     uninstalledApp.value = { ...app }
-    apps.value = apps.value.filter(a => a.id !== app.id)
+    apps.value = apps.value.filter(a => uid(a) !== uid(app))
     selected.value = null
     selectedIcon.value = null
     leftoverState.value = 'idle'
@@ -362,14 +370,14 @@ onMounted(loadApps)
         <ul v-else class="list">
           <li
             v-for="app in filtered"
-            :key="app.id"
+            :key="uid(app)"
             v-visible="() => maybeLoadIcon(app)"
-            :class="['item', { active: selected?.id === app.id }]"
+            :class="['item', { active: isSelected(app) }]"
             @click="selectApp(app)"
           >
             <!-- Icon or letter badge -->
             <span class="icon-wrap">
-              <img v-if="iconCache[app.id]" :src="iconCache[app.id]!" class="list-icon" alt="" />
+              <img v-if="iconCache[uid(app)]" :src="iconCache[uid(app)]!" class="list-icon" alt="" />
               <span v-else class="badge" :style="{ background: badgeColor(app.name) }">
                 {{ app.name[0]?.toUpperCase() }}
               </span>
