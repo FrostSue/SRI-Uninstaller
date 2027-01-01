@@ -24,7 +24,7 @@ const { dialog, ask, answer } = useDialog()
 const session = useUninstallSession(ask, removed => {
   apps.value = apps.value.filter(a => uid(a) !== uid(removed))
   if (isSelected(removed)) clearSelection()
-})
+}, reloadApps)
 const { app: uninstalledApp, state, starting, busy, leftovers } = session
 
 // ── Lazy-load icon directive ─────────────────────────────────────────────────
@@ -128,6 +128,14 @@ async function loadApps() {
   } finally {
     loading.value = false
   }
+}
+
+/** Reloads the list without losing what the user is looking at. */
+async function reloadApps() {
+  const previous = selected.value
+  await loadApps()
+  const same = previous && !selected.value && apps.value.find(a => uid(a) === uid(previous))
+  if (same) await selectApp(same)
 }
 
 async function maybeLoadIcon(app: AppInfo) {

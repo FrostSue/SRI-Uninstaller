@@ -16,7 +16,11 @@ interface Notice {
 }
 
 /** One program from the start of its uninstaller to the end of its cleanup. */
-export function useUninstallSession(ask: Ask, onRemoved: (app: AppInfo) => void) {
+export function useUninstallSession(
+  ask: Ask,
+  onRemoved: (app: AppInfo) => void,
+  onInstalledAgain: () => void,
+) {
   const app = ref<AppInfo | null>(null)
   const state = ref<State>('started')
   const starting = ref(false)
@@ -107,6 +111,7 @@ export function useUninstallSession(ask: Ask, onRemoved: (app: AppInfo) => void)
       const error = toAppError(e)
       if (error.code === 'StillInstalled') {
         backToStarted(current.name)
+        onInstalledAgain()
       } else {
         state.value = 'removed'
         fail(`The scan failed: ${error.message}`)
@@ -182,6 +187,7 @@ export function useUninstallSession(ask: Ask, onRemoved: (app: AppInfo) => void)
       const installed = stopped.code === 'StillInstalled'
       state.value = installed ? 'started' : 'removed'
       fail(`${count} Stopped: ${installed ? `${current.name} is installed again.` : `${stopped.message}.`}`)
+      if (installed) onInstalledAgain()
     } else if (deleted < total) {
       fail(`${count} The reason is shown on each remaining item.`)
     } else {
