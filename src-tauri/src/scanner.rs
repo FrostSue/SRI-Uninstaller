@@ -1,5 +1,5 @@
-use serde::{Deserialize, Serialize};
 use anyhow::Result;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum AppCategory {
@@ -66,9 +66,15 @@ fn categorize(name: &str, publisher: &Option<String>, uninstall: &Option<String>
     // Python sub-components (keep the main Python X.Y.Z install as Regular)
     if nl.starts_with("python ") {
         let python_sub: &[&str] = &[
-            "add to path", "core interpreter", "development librar",
-            "documentation (", "pip bootstrap", "standard library",
-            "tcl/tk support", "test suite", "executables (",
+            "add to path",
+            "core interpreter",
+            "development librar",
+            "documentation (",
+            "pip bootstrap",
+            "standard library",
+            "tcl/tk support",
+            "test suite",
+            "executables (",
         ];
         for pat in python_sub {
             if nl.contains(pat) {
@@ -88,66 +94,113 @@ fn categorize(name: &str, publisher: &Option<String>, uninstall: &Option<String>
     // System components by name
     let sys_name: &[&str] = &[
         // Windows SDK / Runtime / WinRT
-        "windows sdk", "windows app sdk", "windows kits",
-        "winrt", "windows runtime", "universal crt",
+        "windows sdk",
+        "windows app sdk",
+        "windows kits",
+        "winrt",
+        "windows runtime",
+        "universal crt",
         // .NET
-        "microsoft .net", ".net framework", ".net runtime", ".net desktop runtime",
-        ".net core runtime", "asp.net core", "dotnet runtime",
+        "microsoft .net",
+        ".net framework",
+        ".net runtime",
+        ".net desktop runtime",
+        ".net core runtime",
+        "asp.net core",
+        "dotnet runtime",
         // Visual C++
-        "microsoft visual c++", "visual c++ ", "vc_redist", "c++ redistributable", "vcredist",
+        "microsoft visual c++",
+        "visual c++ ",
+        "vc_redist",
+        "c++ redistributable",
+        "vcredist",
         // DirectX
-        "directx", "direct3d",
+        "directx",
+        "direct3d",
         // Windows Security / Defender
-        "windows defender", "microsoft security", "windows malicious software",
+        "windows defender",
+        "microsoft security",
+        "windows malicious software",
         // Core Windows
-        "microsoft windows", "windows driver kit",
+        "microsoft windows",
+        "windows driver kit",
         // XML / SQL / DB
-        "microsoft xml", "msxml",
+        "microsoft xml",
+        "msxml",
         "microsoft report viewer",
-        "microsoft sql server", "sql server native",
+        "microsoft sql server",
+        "sql server native",
         "microsoft access database engine",
-        "microsoft oledb", "microsoft odbc",
+        "microsoft oledb",
+        "microsoft odbc",
         // Visual Studio build artifacts
-        "visual studio build tools", "windows performance toolkit",
+        "visual studio build tools",
+        "windows performance toolkit",
         // Realtek
-        "realtek high definition audio", "realtek ethernet",
-        "realtek card reader", "realtek hd audio", "realtek pcie",
+        "realtek high definition audio",
+        "realtek ethernet",
+        "realtek card reader",
+        "realtek hd audio",
+        "realtek pcie",
         // Intel system components
-        "intel(r) management engine", "intel management engine",
-        "intel(r) trusted execution", "intel trusted execution",
-        "intel(r) dynamic platform", "intel dynamic platform",
-        "intel serial io", "intel(r) serial io",
+        "intel(r) management engine",
+        "intel management engine",
+        "intel(r) trusted execution",
+        "intel trusted execution",
+        "intel(r) dynamic platform",
+        "intel dynamic platform",
+        "intel serial io",
+        "intel(r) serial io",
         "intel(r) processor diagnostics",
-        "intel(r) chipset device", "intel chipset device",
-        "intel(r) rapid storage", "intel rapid storage",
-        "intel(r) optane", "intel optane",
-        "intel(r) wireless bluetooth", "intel wireless bluetooth",
-        "intel(r) wi-fi driver", "intel wi-fi driver",
+        "intel(r) chipset device",
+        "intel chipset device",
+        "intel(r) rapid storage",
+        "intel rapid storage",
+        "intel(r) optane",
+        "intel optane",
+        "intel(r) wireless bluetooth",
+        "intel wireless bluetooth",
+        "intel(r) wi-fi driver",
+        "intel wi-fi driver",
         "intel(r) ethernet connection",
         // AMD system components (not user-facing Adrenalin)
-        "amd chipset driver", "amd psp driver", "amd pci driver",
+        "amd chipset driver",
+        "amd psp driver",
+        "amd pci driver",
         // NVIDIA system components
-        "nvidia physx system", "nvidia hd audio driver",
-        "nvidia usb-c driver", "nvidia frameview", "nvidia install application",
+        "nvidia physx system",
+        "nvidia hd audio driver",
+        "nvidia usb-c driver",
+        "nvidia frameview",
+        "nvidia install application",
         // Windows Extension SDKs and Certification Kits
-        "windows desktop extension sdk", "windows iot extension sdk",
-        "windows mobile extension sdk", "windows team extension sdk",
+        "windows desktop extension sdk",
+        "windows iot extension sdk",
+        "windows mobile extension sdk",
+        "windows team extension sdk",
         "windows software development kit",
         "windows app certification kit",
         // Windows deployment / kit tools
-        "winappdeploy", "kits configuration installer",
+        "winappdeploy",
+        "kits configuration installer",
         // Microsoft Edge WebView2 (runtime, not the browser itself)
-        "microsoft edge webview2", "webview2 runtime",
+        "microsoft edge webview2",
+        "webview2 runtime",
         // Microsoft GameInput (input device driver component)
         "microsoft gameinput",
         // Visual Studio Setup internal components
         "visual studio setup",
         // OEM system tools
-        "hp support assistant", "hp sure sense",
-        "dell supportassist", "dell update", "dell command update",
-        "lenovo system update", "lenovo vantage service",
+        "hp support assistant",
+        "hp sure sense",
+        "dell supportassist",
+        "dell update",
+        "dell command update",
+        "lenovo system update",
+        "lenovo vantage service",
         "asus armoury crate service",
-        "acer care center", "acer quick access",
+        "acer care center",
+        "acer quick access",
         // Apple / misc system services
         "apple mobile device support",
         "apple software update",
@@ -165,9 +218,19 @@ fn categorize(name: &str, publisher: &Option<String>, uninstall: &Option<String>
     // Microsoft publisher + system-sounding name
     if pl.contains("microsoft") {
         let ms_sys: &[&str] = &[
-            "redistributable", " runtime", " sdk ", " tools", " pack",
-            "framework", "component", "driver", "update", "policy",
-            "service pack", " api ", "module",
+            "redistributable",
+            " runtime",
+            " sdk ",
+            " tools",
+            " pack",
+            "framework",
+            "component",
+            "driver",
+            "update",
+            "policy",
+            "service pack",
+            " api ",
+            "module",
         ];
         for pat in ms_sys {
             if nl.contains(pat) {
@@ -184,8 +247,7 @@ pub fn scan_installed_apps() -> Result<Vec<AppInfo>> {
     use windows::Win32::System::Registry::*;
     use windows::core::PCWSTR;
 
-    const UNINSTALL_PATH: &str =
-        "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
+    const UNINSTALL_PATH: &str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
     const UNINSTALL_PATH_X86: &str =
         "SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
 
@@ -239,8 +301,10 @@ pub fn scan_installed_apps() -> Result<Vec<AppInfo>> {
 
             let subkey_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
             let subkey_path = format!("{}\\{}", path, subkey_name);
-            let subkey_path_wide: Vec<u16> =
-                subkey_path.encode_utf16().chain(std::iter::once(0)).collect();
+            let subkey_path_wide: Vec<u16> = subkey_path
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
 
             let mut subkey = HKEY::default();
             let open_res = unsafe {
@@ -270,10 +334,7 @@ pub fn scan_installed_apps() -> Result<Vec<AppInfo>> {
                             install_location: read_reg_string(subkey, "InstallLocation"),
                             install_date: read_reg_string(subkey, "InstallDate"),
                             uninstall_string,
-                            quiet_uninstall_string: read_reg_string(
-                                subkey,
-                                "QuietUninstallString",
-                            ),
+                            quiet_uninstall_string: read_reg_string(subkey, "QuietUninstallString"),
                             estimated_size_kb: read_reg_dword(subkey, "EstimatedSize"),
                             source: source.clone(),
                             category,
@@ -340,9 +401,8 @@ fn read_reg_string(hkey: windows::Win32::System::Registry::HKEY, value: &str) ->
         return None;
     }
 
-    let u16_slice = unsafe {
-        std::slice::from_raw_parts(buf.as_ptr() as *const u16, data_size as usize / 2)
-    };
+    let u16_slice =
+        unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u16, data_size as usize / 2) };
 
     let s = String::from_utf16_lossy(u16_slice);
     let s = s.trim_end_matches('\0').to_string();
