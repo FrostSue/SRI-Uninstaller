@@ -18,11 +18,21 @@ interface AppInfo {
 }
 
 interface LeftoverItem {
-  kind: string
+  id: number
+  kind: 'folder' | 'file' | 'registry_key' | 'registry_value'
   path: string
-  reg_root: string
-  reg_subkey: string
   description: string
+}
+
+interface AppError {
+  code: 'StillInstalled' | 'Protected' | 'AccessDenied' | 'InUse' | 'NotFound' | 'Stale' | 'Other'
+  message: string
+}
+
+function toAppError(e: unknown): AppError {
+  return typeof e === 'object' && e !== null && 'code' in e
+    ? e as AppError
+    : { code: 'Other', message: String(e) }
 }
 
 const apps = ref<AppInfo[]>([])
@@ -62,8 +72,8 @@ function modalAnswer(ok: boolean) {
 const uninstalledApp = ref<AppInfo | null>(null)
 const leftovers = ref<LeftoverItem[]>([])
 const leftoverState = ref<'idle' | 'scanning' | 'done'>('idle')
-const deletingPaths = ref<string[]>([])
-const selectedLeftovers = ref<Set<string>>(new Set())
+const deletingIds = ref<number[]>([])
+const selectedLeftovers = ref<Set<number>>(new Set())
 
 // ── Lazy-load icon directive ─────────────────────────────────────────────────
 const vVisible = {
@@ -166,7 +176,7 @@ async function loadApps() {
   try {
     apps.value = await invoke<AppInfo[]>('get_installed_apps')
   } catch (e) {
-    error.value = String(e)
+    error.value = toAppError(e).message
   } finally {
     loading.value = false
   }
@@ -222,18 +232,18 @@ async function doUninstall(quiet: boolean) {
   uninstalling.value = true
   try {
     await invoke('run_uninstall', {
-      uninstallString: app.uninstall_string,
-      quietUninstallString: app.quiet_uninstall_string,
+      source: app.source,
+      id: app.id,
       useQuiet: quiet,
     })
     uninstalledApp.value = { ...app }
-    apps.value = apps.value.filter(a => uid(a) !== uid(app))
     selected.value = null
     selectedIcon.value = null
     leftoverState.value = 'idle'
     leftovers.value = []
+    selectedLeftovers.value = new Set()
   } catch (e) {
-    await showConfirm('Uninstall Failed', String(e), 'OK', false)
+    await showConfirm('Uninstall Failed', toAppError(e).message, 'OK', false)
   } finally {
     uninstalling.value = false
   }
@@ -241,51 +251,60 @@ async function doUninstall(quiet: boolean) {
 
 async function scanLeftovers() {
   if (!uninstalledApp.value) return
+  const app = uninstalledApp.value
   leftoverState.value = 'scanning'
+  leftovers.value = []
+  selectedLeftovers.value = new Set()
   try {
-    const app = uninstalledApp.value
-    leftovers.value = await invoke<LeftoverItem[]>('scan_leftovers', {
-      appId: app.id,
-      appName: app.name,
-      installLocation: app.install_location,
-      publisher: app.publisher,
-    })
-  } catch (e) { console.error(e) }
-  leftoverState.value = 'done'
-}
-
-async function deleteLeftover(item: LeftoverItem) {
-  deletingPaths.value = [...deletingPaths.value, item.path]
-  try {
-    await invoke('delete_leftover', {
-      kind: item.kind,
-      regRoot: item.reg_root,
-      regSubkey: item.reg_subkey,
-      path: item.path,
-    })
-    leftovers.value = leftovers.value.filter(l => l.path !== item.path)
+    const found = await invoke<LeftoverItem[]>('scan_leftovers', { source: app.source, id: app.id })
+    if (uninstalledApp.value !== app) return
+    leftovers.value = found
+    leftoverState.value = 'done'
+    // The scan only succeeds once the program's own registry entry is gone.
+    apps.value = apps.value.filter(a => uid(a) !== uid(app))
   } catch (e) {
-    const msg = String(e)
-    const needsAdmin = msg.includes('0x80070005') || msg.toLowerCase().includes('access') || msg.toLowerCase().includes('denied')
-    if (needsAdmin) {
-      const restart = await showConfirm(
-        'Administrator Required',
-        'Deleting HKLM registry keys requires running as Administrator.\n\nRestart the app as Administrator?',
-        'Restart as Admin',
-        false,
-      )
-      if (restart) await invoke('restart_as_admin')
-    } else {
-      await showConfirm('Failed to delete', msg, 'OK', false)
-    }
-  } finally {
-    deletingPaths.value = deletingPaths.value.filter(p => p !== item.path)
+    if (uninstalledApp.value !== app) return
+    leftoverState.value = 'idle'
+    const err = toAppError(e)
+    const message = err.code === 'StillInstalled'
+      ? `"${app.name}" is still installed. Finish its uninstaller, then scan again.`
+      : err.message
+    await showConfirm('Cannot scan for leftovers', message, 'OK', false)
   }
 }
 
-function toggleLeftover(path: string) {
+async function deleteLeftover(item: LeftoverItem) {
+  deletingIds.value = [...deletingIds.value, item.id]
+  try {
+    await invoke('delete_leftover', { itemId: item.id })
+    leftovers.value = leftovers.value.filter(l => l.id !== item.id)
+  } catch (e) {
+    const err = toAppError(e)
+    if (err.code === 'AccessDenied') {
+      const restart = await showConfirm(
+        'Administrator Required',
+        'Deleting this item requires running as Administrator.\n\nRestart the app as Administrator?',
+        'Restart as Admin',
+        false,
+      )
+      if (restart) {
+        try {
+          await invoke('restart_as_admin')
+        } catch (e) {
+          await showConfirm('Restart failed', toAppError(e).message, 'OK', false)
+        }
+      }
+    } else {
+      await showConfirm('Failed to delete', err.message, 'OK', false)
+    }
+  } finally {
+    deletingIds.value = deletingIds.value.filter(id => id !== item.id)
+  }
+}
+
+function toggleLeftover(id: number) {
   const s = new Set(selectedLeftovers.value)
-  if (s.has(path)) s.delete(path); else s.add(path)
+  if (s.has(id)) s.delete(id); else s.add(id)
   selectedLeftovers.value = s
 }
 
@@ -293,12 +312,12 @@ function toggleAllLeftovers() {
   if (selectedLeftovers.value.size === leftovers.value.length) {
     selectedLeftovers.value = new Set()
   } else {
-    selectedLeftovers.value = new Set(leftovers.value.map(l => l.path))
+    selectedLeftovers.value = new Set(leftovers.value.map(l => l.id))
   }
 }
 
 async function deleteSelected() {
-  const toDelete = leftovers.value.filter(l => selectedLeftovers.value.has(l.path))
+  const toDelete = leftovers.value.filter(l => selectedLeftovers.value.has(l.id))
   for (const item of toDelete) {
     await deleteLeftover(item)
   }
@@ -397,7 +416,7 @@ onMounted(loadApps)
         <!-- Leftover panel (shown after uninstall) -->
         <div v-if="uninstalledApp" class="lo-panel">
           <div class="lo-header">
-            <span class="lo-ok">✓ Uninstalled: <strong>{{ uninstalledApp.name }}</strong></span>
+            <span class="lo-ok">{{ leftoverState === 'done' ? '✓ Removed:' : 'Uninstaller started:' }} <strong>{{ uninstalledApp.name }}</strong></span>
             <div class="lo-actions">
               <button v-if="leftoverState === 'idle'" @click="scanLeftovers" class="btn-scan">
                 Scan for leftovers
@@ -425,31 +444,31 @@ onMounted(loadApps)
               </label>
               <button
                 class="btn-lo-del-sel"
-                :disabled="selectedLeftovers.size === 0 || deletingPaths.length > 0"
+                :disabled="selectedLeftovers.size === 0 || deletingIds.length > 0"
                 @click="deleteSelected"
               >
-                {{ deletingPaths.length > 0 ? 'Deleting…' : `Delete Selected (${selectedLeftovers.size})` }}
+                {{ deletingIds.length > 0 ? 'Deleting…' : `Delete Selected (${selectedLeftovers.size})` }}
               </button>
             </div>
             <ul class="lo-list">
-              <li v-for="item in leftovers" :key="item.path" class="lo-item" :class="{ selected: selectedLeftovers.has(item.path) }">
+              <li v-for="item in leftovers" :key="item.id" class="lo-item" :class="{ selected: selectedLeftovers.has(item.id) }">
                 <input
                   type="checkbox"
                   class="lo-check"
-                  :checked="selectedLeftovers.has(item.path)"
-                  :disabled="deletingPaths.includes(item.path)"
-                  @change="toggleLeftover(item.path)"
+                  :checked="selectedLeftovers.has(item.id)"
+                  :disabled="deletingIds.includes(item.id)"
+                  @change="toggleLeftover(item.id)"
                 />
-                <span class="lo-kind" :class="item.kind">{{ item.kind }}</span>
+                <span class="lo-kind" :class="item.kind">{{ item.kind.replace('_', ' ') }}</span>
                 <div class="lo-info">
                   <span class="lo-desc">{{ item.description }}</span>
                   <span class="lo-path">{{ item.path }}</span>
                 </div>
                 <button
                   class="btn-lo-del"
-                  :disabled="deletingPaths.includes(item.path)"
+                  :disabled="deletingIds.includes(item.id)"
                   @click="deleteLeftover(item)"
-                >{{ deletingPaths.includes(item.path) ? '…' : 'Delete' }}</button>
+                >{{ deletingIds.includes(item.id) ? '…' : 'Delete' }}</button>
               </li>
             </ul>
           </div>
@@ -888,7 +907,8 @@ body {
   text-transform: uppercase;
   letter-spacing: .3px;
 }
-.lo-kind.registry { background: #2a1a0a; color: #d4a855; }
+.lo-kind.registry_key,
+.lo-kind.registry_value { background: #2a1a0a; color: #d4a855; }
 .lo-kind.folder   { background: #0a1a2a; color: #5ba4d4; }
 .lo-kind.file     { background: #1a0a2a; color: #a07ad4; }
 
