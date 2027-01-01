@@ -102,6 +102,24 @@ impl LocalPath {
         Some(Self { parts })
     }
 
+    /// Reads a path the way Windows would: "." and ".." are resolved and trailing dots and
+    /// spaces dropped. Only for paths that get protected.
+    fn parse_loosely(text: &str) -> Option<Self> {
+        let mut parts = text.split('\\');
+        let mut path = Self::parse(&format!("{}\\", parts.next()?))?;
+        for part in parts {
+            match part.trim_end_matches(' ') {
+                "" | "." => {}
+                ".." if path.is_root() => {}
+                ".." => path = path.parent()?,
+                part => {
+                    path = Self::parse(&path.join(part.trim_end_matches(['.', ' '])).to_string())?
+                }
+            }
+        }
+        Some(path)
+    }
+
     fn from_canonical(path: &Path) -> Option<Self> {
         Self::parse(path.to_str()?.strip_prefix(r"\\?\")?)
     }
@@ -350,23 +368,30 @@ impl<'a> Guard<'a> {
     pub fn new(folders: &'a ProtectedFolders, removed: &AppInfo, installed: &[AppInfo]) -> Self {
         let mut publishers = publisher_names(removed.publisher.as_deref().unwrap_or_default());
         publishers.retain(|name| !is_reserved_vendor(name));
+        let mut is_location_unknown = false;
+        let mut other_folders = Vec::new();
+        for app in installed {
+            let (found, is_unknown) = program_folders(app);
+            other_folders.extend(found.iter().flat_map(LocalPath::forms));
+            is_location_unknown |= is_unknown;
+        }
+        // Entries that point at a shared root or into Windows (msiexec) own nothing there.
+        other_folders.retain(|path| {
+            !folders.is_shared_root(path)
+                && !folders.sealed.iter().any(|sealed| sealed.contains(path))
+        });
         let mut guard = Self {
             folders,
             names: usable_names(removed, installed),
             publishers,
             install: None,
             other_names: installed.iter().flat_map(claimed_names).collect(),
-            other_folders: installed
-                .iter()
-                .flat_map(program_folders)
-                .flat_map(|path| path.forms())
-                // Entries that point at a shared root or into Windows (msiexec) own nothing there.
-                .filter(|path| {
-                    !folders.is_shared_root(path)
-                        && !folders.sealed.iter().any(|sealed| sealed.contains(path))
-                })
-                .collect(),
+            other_folders,
         };
+        // The install folder can be anywhere, so any program with an unknown location may share it.
+        if is_location_unknown {
+            return guard;
+        }
         let install = removed.install_location.as_deref().and_then(install_folder);
         let install = install.and_then(|path| match resolve_target(&path) {
             Ok(real) => Some(real),
@@ -486,9 +511,15 @@ impl<'a> Guard<'a> {
             .and_then(|path| LocalPath::parse(&path))
             .map(|path| path.forms())
             .unwrap_or_default();
-        let inside =
-            |roots: &[LocalPath]| programs.iter().any(|p| roots.iter().any(|r| r.contains(p)));
-        if inside(&self.other_folders) || !(self.matches(name) || inside(self.install.as_slice())) {
+        let inside = |paths: &[LocalPath], roots: &[LocalPath]| {
+            paths.iter().any(|p| roots.iter().any(|r| r.contains(p)))
+        };
+        let mentioned: Vec<LocalPath> = mentioned_paths(command.unwrap_or_default(), false)
+            .iter()
+            .flat_map(LocalPath::forms)
+            .collect();
+        let is_own = self.matches(name) || inside(&programs, self.install.as_slice());
+        if !is_own || inside(&mentioned, &self.other_folders) {
             return Err(refused());
         }
         Ok(())
@@ -499,30 +530,78 @@ fn install_folder(text: &str) -> Option<LocalPath> {
     LocalPath::parse(&expand_env(text))
 }
 
-/// Folders an installed program is known to use.
-fn program_folders(app: &AppInfo) -> Vec<LocalPath> {
-    let icon = app.icon_path.as_deref().map(|icon| {
-        // "C:\App\app.exe,0" and "C:\App\app.exe,-101" carry an icon index.
-        match icon.rsplit_once(',') {
-            Some((path, index)) if index.trim().parse::<i32>().is_ok() => path,
-            _ => icon,
-        }
-    });
-    let commands = [
-        icon,
-        app.uninstall_string.as_deref(),
-        app.quiet_uninstall_string.as_deref(),
-    ];
-    let mut folders: Vec<LocalPath> = commands
-        .into_iter()
-        .flatten()
-        .filter_map(program_path)
-        .filter_map(|path| LocalPath::parse(&path)?.parent())
-        .collect();
-    folders.extend(app.install_location.as_deref().and_then(install_folder));
-    folders
+/// Folders an installed program is known to use, and whether its own location is unknown.
+fn program_folders(app: &AppInfo) -> (Vec<LocalPath>, bool) {
+    let install = app.install_location.as_deref().unwrap_or_default();
+    let mut folders = mentioned_paths(install, true);
+    let is_unknown = folders.is_empty() && may_be_local(&expand_env(install));
+    for command in [
+        &app.icon_path,
+        &app.uninstall_string,
+        &app.quiet_uninstall_string,
+    ] {
+        folders.extend(mentioned_paths(
+            command.as_deref().unwrap_or_default(),
+            false,
+        ));
+    }
+    (folders, is_unknown)
 }
 
+/// True for text that looks like a path and is not on a network share.
+fn may_be_local(text: &str) -> bool {
+    let text = text.trim().trim_matches('"').replace('/', "\\");
+    let is_network = match text.strip_prefix(r"\\") {
+        Some(rest) => match rest.strip_prefix(r"?\").or(rest.strip_prefix(r".\")) {
+            Some(device) => device.to_ascii_uppercase().starts_with("UNC\\"),
+            None => true,
+        },
+        None => false,
+    };
+    !is_network && text.contains([':', '\\', '%'])
+}
+
+/// Every drive path found anywhere in `text`, with a file replaced by its folder. This is a
+/// generous guess that may only be used to protect folders, never to allow a delete.
+fn mentioned_paths(text: &str, is_single_path: bool) -> Vec<LocalPath> {
+    const FILE_ENDINGS: [&str; 16] = [
+        ".exe", ".com", ".bat", ".cmd", ".dll", ".msi", ".ocx", ".cpl", ".vbs", ".js", ".ps1",
+        ".jar", ".ico", ".lnk", ".hta", ".scr",
+    ];
+    let text = expand_env(text).replace('/', "\\");
+    let starts: Vec<usize> = text
+        .match_indices(":\\")
+        .filter(|(colon, _)| text[..*colon].ends_with(|c: char| c.is_ascii_alphabetic()))
+        .map(|(colon, _)| colon - 1)
+        .collect();
+    let mut found = Vec::new();
+    for (index, &start) in starts.iter().enumerate() {
+        let end = starts.get(index + 1).copied().unwrap_or(text.len());
+        let path = &text[start..end];
+        let path = path
+            .split(|c: char| c.is_control() || "<>\"|?*".contains(c))
+            .next()
+            .unwrap_or_default();
+        let lower = path.to_ascii_lowercase();
+        let files: Vec<LocalPath> = FILE_ENDINGS
+            .iter()
+            .flat_map(|ending| lower.match_indices(ending))
+            .map(|(at, ending)| at + ending.len())
+            .filter(|&end| !path[end..].starts_with(|c: char| c.is_alphanumeric()))
+            .filter_map(|end| LocalPath::parse_loosely(&path[..end])?.parent())
+            .collect();
+        if files.is_empty() && !is_single_path && !text[..start].ends_with('"') {
+            // Without quotes, arguments may follow the path after any of these.
+            let ends = path.match_indices([' ', ',', ';', '&']);
+            found.extend(ends.filter_map(|(end, _)| LocalPath::parse_loosely(&path[..end])));
+        }
+        if files.is_empty() || is_single_path {
+            found.extend(LocalPath::parse_loosely(path));
+        }
+        found.extend(files);
+    }
+    found
+}
 #[cfg(test)]
 pub mod testing {
     use super::*;
@@ -755,6 +834,58 @@ mod tests {
     }
 
     #[test]
+    fn a_neighbour_protects_its_folder_however_it_is_written() {
+        let folders = folders();
+        let removed = at("Foobar", r"D:\Games\Foobar");
+        let is_offered = |neighbour: AppInfo| {
+            let guard = Guard::new(&folders, &removed, &[neighbour]);
+            guard.install.is_some()
+        };
+        for command in [
+            r"D:\Games\Foobar\un.bat /S",
+            r"D:\Games\Foobar\un /S",
+            "D:/Games/Foobar/un.exe",
+            r"\\?\D:\Games\Foobar\x.exe",
+            r"rundll32.exe D:\Games\Foobar\un.dll,Entry",
+            r"rundll32.exe C:\Windows\a.dll,Entry D:\Games\Foobar\un.inf",
+            r#"cmd.exe /c "D:\Games\Foobar\un.bat""#,
+            r"cmd.exe /c rd /s D:\Games\Foobar & echo done",
+            r#"msiexec /x a.msi DIR="D:\Games\Foobar""#,
+            r#""D:\Games\Foobar\un.exe"#,
+        ] {
+            let uninstall = AppInfo {
+                uninstall_string: Some(command.into()),
+                ..app("Neighbour", "")
+            };
+            assert!(!is_offered(uninstall), "{command}");
+            let icon = AppInfo {
+                icon_path: Some(command.into()),
+                ..app("Neighbour", "")
+            };
+            assert!(!is_offered(icon), "{command}");
+        }
+        for (install, offered) in [
+            (r"\\?\D:\Games\Foobar", false),
+            (r"D:\Games\Foobar\.", false),
+            (r"D:\Games\Other\..\Foobar", false),
+            (r"D:\Games\Foobar. ", false),
+            (r"D:\Games\Foobar\un.exe", false),
+            // Not understood, so it could be the same folder
+            (r"\Games\Foobar", false),
+            (r"D:Foobar", false),
+            (r"\\?\Volume{0}\Games\Foobar", false),
+            (r"%SRI_UNKNOWN%\Foobar", false),
+            (r"\\server\share\Foobar", true),
+            (r"\\?\UNC\server\share\Foobar", true),
+            (r"D:\Games\Foobar 2", true),
+            ("unknown", true),
+            (" ", true),
+        ] {
+            assert_eq!(is_offered(at("Neighbour", install)), offered, "{install}");
+        }
+    }
+
+    #[test]
     fn data_folders_need_an_exact_name_in_an_expected_place() {
         let folders = folders();
         let firefox = Guard::new(&folders, &app("Firefox", "Mozilla Corporation"), &[]);
@@ -872,6 +1003,12 @@ mod tests {
             (run, "Tray", own_unquoted, true),
             (run, "Foobar", other, false),
             (run, "Tray", other, false),
+            (
+                run,
+                "Foobar",
+                Some(r#"cmd /c "C:\Program Files\Neighbour\n.bat""#),
+                false,
+            ),
             (run, "FoobarHelper", None, false),
             (run, "Foo", None, false),
             (run, "", own, false),
