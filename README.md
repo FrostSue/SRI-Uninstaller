@@ -27,7 +27,6 @@ A fast, offline Windows uninstaller with deep leftover detection. SRI Uninstalle
 ## Features
 
 - **Registry scanner** — reads all installed apps from HKLM (x64 + x86) and HKCU
-- **Snapshot engine** — captures registry SOFTWARE keys (2 levels) + AppData/ProgramData filesystem state before uninstall; diffs after to find confirmed leftovers the uninstaller missed
 - **Uninstall engine** — runs EXE and silent uninstallers; detects silent flags automatically where possible
 - **Deep leftover scanner** — enumerates every SOFTWARE subkey under HKLM/HKCU, checks Run keys, AppData, ProgramData, and the app's install folder
 - **Checkbox-based cleanup** — select individual or all leftover entries, then delete in one click
@@ -39,7 +38,7 @@ A fast, offline Windows uninstaller with deep leftover detection. SRI Uninstalle
 
 ## Tech Stack
 
-- **Backend:** Rust 2024 edition, Tauri 2, `windows-rs 0.60`, `walkdir`
+- **Backend:** Rust 2024 edition, Tauri 2, `windows-rs 0.60`
 - **Frontend:** Vue 3, TypeScript, Vite
 - **Target:** Windows 10 / 11 x64
 
@@ -101,7 +100,7 @@ v0.1.0 was built as a release binary (`cargo tauri build`) and manually tested o
 - [x] Deep leftover scanner (registry + filesystem)
 - [x] Checkbox-based leftover cleanup
 - [x] Admin-aware deletion with UAC restart
-- [x] Snapshot engine (before/after diff — confirms leftovers the uninstaller missed)
+- [ ] Snapshot engine (before/after comparison, being redesigned)
 - [ ] MSI / MSIX uninstaller support
 - [ ] Startup manager
 - [ ] Batch uninstall
