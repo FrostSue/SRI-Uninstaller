@@ -25,7 +25,7 @@ const session = useUninstallSession(ask, removed => {
   apps.value = apps.value.filter(a => uid(a) !== uid(removed))
   if (isSelected(removed)) clearSelection()
 }, reloadApps)
-const { app: uninstalledApp, state, starting, busy, leftovers } = session
+const { app: uninstalledApp, starting, busy, unfinished } = session
 
 // ── Lazy-load icon directive ─────────────────────────────────────────────────
 const vVisible = {
@@ -176,8 +176,8 @@ async function doUninstall(quiet: boolean) {
     : 'The uninstaller window may appear.'
   if (!silent && app.category === 'Steam') message += ' Steam will open its own uninstall dialog.'
   if (!silent && app.category === 'Epic') message += ' Epic Games Launcher will open its own uninstall dialog.'
-  if (uninstalledApp.value && (state.value === 'removed' || leftovers.value.length > 0)) {
-    message += `\n\nThe unfinished cleanup of ${uninstalledApp.value.name} will be closed, and you cannot get it back.`
+  if (unfinished.value) {
+    message += `\n\nThe unfinished cleanup of ${unfinished.value} will be closed, and you cannot get it back.`
   }
   if (!await ask({ title: `${label} "${app.name}"?`, message, confirmLabel: label, danger: true })) return
   if (await session.start(app, quiet)) clearSelection()
