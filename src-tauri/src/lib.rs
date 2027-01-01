@@ -3,6 +3,7 @@ mod icons;
 mod launch;
 mod matching;
 mod registry;
+mod safety;
 mod scanner;
 #[cfg(test)]
 mod testing;
