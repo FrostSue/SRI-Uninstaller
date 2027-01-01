@@ -1,5 +1,6 @@
 mod error;
 mod icons;
+mod launch;
 mod matching;
 mod registry;
 mod scanner;
