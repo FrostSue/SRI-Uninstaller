@@ -425,6 +425,27 @@ mod tests {
     }
 
     #[test]
+    fn a_program_named_like_its_publisher_loses_only_its_install_folder() {
+        for publisher in ["Logitech", "Logitech Inc."] {
+            let pc = Pc::new();
+            let mut removed = app("Logitech", publisher);
+            pc.folder("ProgramData\\Logitech\\OtherProduct");
+            pc.hive
+                .create(Hive::Hklm, "SOFTWARE\\Logitech\\OtherProduct");
+            assert!(pc.scan(&removed).unwrap().is_empty(), "{publisher}");
+
+            let install = pc.folder("Users\\me\\AppData\\Local\\Programs\\Logitech");
+            removed.install_location = Some(install.display().to_string());
+            assert_eq!(
+                pc.scan_paths(&removed),
+                ["Users\\me\\AppData\\Local\\Programs\\Logitech"]
+            );
+            pc.install(AppSource::Hkcu, "New", &[("Publisher", "Logitech")]);
+            assert!(pc.scan(&removed).unwrap().is_empty(), "{publisher}");
+        }
+    }
+
+    #[test]
     fn a_games_folder_is_never_offered() {
         let pc = Pc::new();
         let games = pc.folder("Games");
