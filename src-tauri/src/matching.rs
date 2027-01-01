@@ -196,7 +196,7 @@ fn own_names(app: &AppInfo) -> HashSet<String> {
 
 /// Every name another installed program may be known by. Wider than `own_names` on purpose:
 /// "Python 3.11.2 Core Interpreter" also claims "Python".
-fn claimed_names(app: &AppInfo) -> HashSet<String> {
+pub fn claimed_names(app: &AppInfo) -> HashSet<String> {
     let mut names = own_names(app);
     let words = words(&app.name);
     let base = words
