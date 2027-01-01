@@ -1,0 +1,372 @@
+//! Decides which names belong to a removed program. Only whole normalized names count, and a
+//! name that could also mean something else is dropped instead of guessed.
+
+use crate::scanner::AppInfo;
+use std::collections::HashSet;
+
+const MIN_NAME_CHARS: usize = 4;
+
+const GENERIC: &[&str] = &[
+    "access",
+    "adobe",
+    "amazon",
+    "android",
+    "app",
+    "appdata",
+    "apple",
+    "application",
+    "applications",
+    "apps",
+    "asus",
+    "backup",
+    "bin",
+    "cache",
+    "classes",
+    "client",
+    "clients",
+    "common",
+    "commonfiles",
+    "config",
+    "crashdumps",
+    "data",
+    "default",
+    "dell",
+    "desktop",
+    "documents",
+    "downloads",
+    "driver",
+    "drivers",
+    "explorer",
+    "files",
+    "framework",
+    "games",
+    "google",
+    "help",
+    "history",
+    "install",
+    "installer",
+    "intel",
+    "java",
+    "launcher",
+    "lenovo",
+    "local",
+    "locallow",
+    "logs",
+    "manager",
+    "microsoft",
+    "microsoftcorporation",
+    "mozilla",
+    "music",
+    "network",
+    "nvidia",
+    "nvidiacorporation",
+    "odbc",
+    "office",
+    "oracle",
+    "packagecache",
+    "packages",
+    "pictures",
+    "player",
+    "plugins",
+    "policies",
+    "program",
+    "programdata",
+    "programfiles",
+    "programs",
+    "publishers",
+    "registeredapplications",
+    "roaming",
+    "runtime",
+    "samsung",
+    "security",
+    "server",
+    "service",
+    "services",
+    "settings",
+    "setup",
+    "software",
+    "sony",
+    "support",
+    "system",
+    "system32",
+    "temp",
+    "test",
+    "tools",
+    "uninstall",
+    "uninstaller",
+    "update",
+    "updater",
+    "updates",
+    "user",
+    "users",
+    "utilities",
+    "videos",
+    "windows",
+    "windowsnt",
+    "wow6432node",
+];
+
+const COMPANY_WORDS: &[&str] = &[
+    "ab",
+    "ag",
+    "as",
+    "bv",
+    "co",
+    "company",
+    "corp",
+    "corporation",
+    "foundation",
+    "gmbh",
+    "inc",
+    "incorporated",
+    "kg",
+    "limited",
+    "llc",
+    "ltd",
+    "nv",
+    "oy",
+    "plc",
+    "pte",
+    "pty",
+    "sa",
+    "sas",
+    "sro",
+    "srl",
+    "team",
+];
+
+const ARCHITECTURES: &[&str] = &[
+    "x64", "x86", "x8664", "amd64", "arm64", "win32", "win64", "64bit", "32bit",
+];
+
+/// Lowercase letters and digits. '+' and '#' are kept: "Notepad++" is not "Notepad".
+pub fn normalize(text: &str) -> String {
+    text.chars()
+        .flat_map(char::to_lowercase)
+        .filter(|c| c.is_alphanumeric() || matches!(c, '+' | '#'))
+        .collect()
+}
+
+pub fn is_generic(normalized: &str) -> bool {
+    GENERIC.contains(&normalized)
+}
+
+fn words(text: &str) -> Vec<&str> {
+    text.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | ',' | '_'))
+        .filter(|word| !word.is_empty())
+        .collect()
+}
+
+fn is_architecture(word: &str) -> bool {
+    ARCHITECTURES.contains(&normalize(word).as_str())
+}
+
+fn is_dotted_version(word: &str) -> bool {
+    let digits = word.strip_prefix(['v', 'V']).unwrap_or(word);
+    digits.contains('.')
+        && digits.starts_with(|c: char| c.is_ascii_digit())
+        && digits
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
+}
+
+fn starts_like_version(word: &str) -> bool {
+    word.strip_prefix(['v', 'V'])
+        .unwrap_or(word)
+        .starts_with(|c: char| c.is_ascii_digit())
+}
+
+/// The name as shown, and the name without a trailing version and architecture.
+fn own_names(app: &AppInfo) -> HashSet<String> {
+    let mut words = words(&app.name);
+    let mut dropped_version = false;
+    while words.len() > 1 {
+        let last = words[words.len() - 1];
+        let is_version = is_dotted_version(last) || app.version.as_deref() == Some(last);
+        let is_label =
+            dropped_version && matches!(normalize(last).as_str(), "version" | "ver" | "v" | "");
+        if !(is_version || is_architecture(last) || is_label) {
+            break;
+        }
+        dropped_version |= is_version;
+        words.pop();
+    }
+    HashSet::from([normalize(&app.name), normalize(&words.concat())])
+}
+
+/// Every name another installed program may be known by. Wider than `own_names` on purpose:
+/// "Python 3.11.2 Core Interpreter" also claims "Python".
+fn claimed_names(app: &AppInfo) -> HashSet<String> {
+    let mut names = own_names(app);
+    let words = words(&app.name);
+    let base = words
+        .iter()
+        .skip(1)
+        .position(|word| starts_like_version(word) || is_architecture(word))
+        .map_or(words.len(), |index| index + 1);
+    names.insert(normalize(&words[..base].concat()));
+    names
+}
+
+/// The publisher as written, and without its company form ("Discord Inc." -> "discord").
+pub fn publisher_names(publisher: &str) -> HashSet<String> {
+    let mut words: Vec<&str> = words(publisher);
+    while words.len() > 1 && COMPANY_WORDS.contains(&normalize(words[words.len() - 1]).as_str()) {
+        words.pop();
+    }
+    let mut names = HashSet::from([normalize(publisher), normalize(&words.concat())]);
+    names.remove("");
+    names
+}
+
+/// The names that may be used to find leftovers of `app` while `installed` is still present.
+pub fn usable_names(app: &AppInfo, installed: &[AppInfo]) -> HashSet<String> {
+    let own_publisher = normalize(app.publisher.as_deref().unwrap_or_default());
+    let mut taken: HashSet<String> = HashSet::from([own_publisher]);
+    for other in installed {
+        taken.extend(claimed_names(other));
+        if let Some(publisher) = &other.publisher {
+            taken.extend(publisher_names(publisher));
+        }
+    }
+    let mut names = own_names(app);
+    names.retain(|name| {
+        name.chars().count() >= MIN_NAME_CHARS && !is_generic(name) && !taken.contains(name)
+    });
+    names
+}
+
+#[cfg(test)]
+pub mod testing {
+    use crate::scanner::{AppCategory, AppInfo, AppSource};
+
+    pub fn app(name: &str, publisher: &str) -> AppInfo {
+        AppInfo {
+            id: name.into(),
+            name: name.into(),
+            version: None,
+            publisher: Some(publisher.into()).filter(|p: &String| !p.is_empty()),
+            install_location: None,
+            install_date: None,
+            uninstall_string: None,
+            quiet_uninstall_string: None,
+            estimated_size_kb: None,
+            source: AppSource::HklmX64,
+            category: AppCategory::Regular,
+            icon_path: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::app;
+    use super::*;
+
+    fn sorted(names: HashSet<String>) -> Vec<String> {
+        let mut names: Vec<_> = names.into_iter().collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn usable_names_without_other_programs() {
+        let cases: &[(&str, &str, &[&str])] = &[
+            (
+                "Notepad++ (64-bit x64)",
+                "Notepad++ Team",
+                &["notepad++", "notepad++64bitx64"],
+            ),
+            ("7-Zip 24.07 (x64)", "Igor Pavlov", &["7zip", "7zip2407x64"]),
+            (
+                "Foo Bar version 1.2.3",
+                "Foo Ltd",
+                &["foobar", "foobarversion123"],
+            ),
+            ("Photoshop 2024", "Adobe Inc.", &["photoshop2024"]),
+            ("Discord", "Discord Inc.", &["discord"]),
+            // Too short
+            ("Git", "The Git Development Community", &[]),
+            ("Git 2.44.0", "The Git Development Community", &["git2440"]),
+            ("VLC", "VideoLAN", &[]),
+            // Generic
+            ("Microsoft", "Microsoft Corporation", &[]),
+            ("Microsoft Corporation", "Microsoft", &[]),
+            ("Update", "Somebody", &[]),
+            ("Google", "Google LLC", &[]),
+            ("Common", "Somebody", &[]),
+            ("WINDOWS", "Somebody", &[]),
+            // Equal to its own publisher
+            ("Logitech", "Logitech", &[]),
+            // Nothing left after normalizing
+            ("", "", &[]),
+            ("..", "", &[]),
+            ("....", "", &[]),
+            ("!!!!!", "", &[]),
+            ("\u{2122}\u{00ae} - .", "", &[]),
+        ];
+        for (name, publisher, expected) in cases {
+            let names = sorted(usable_names(&app(name, publisher), &[]));
+            assert_eq!(names, *expected, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn names_shared_with_installed_programs_are_dropped() {
+        let cases: &[(&str, (&str, &str), &[&str])] = &[
+            // Same product, other edition
+            ("Foobar (x64)", ("Foobar (x86)", ""), &["foobarx64"]),
+            ("Foobar", ("foobar", ""), &[]),
+            ("Foobar", ("Foobar 2.1", ""), &[]),
+            ("Foobar 1.0", ("Foobar 2023", ""), &["foobar10"]),
+            (
+                "Python 3.12.1 (64-bit)",
+                (
+                    "Python 3.11.2 Core Interpreter (64-bit)",
+                    "Python Software Foundation",
+                ),
+                &["python312164bit"],
+            ),
+            // Name of another program's publisher
+            ("Discord", ("Discord PTB", "Discord Inc."), &[]),
+            ("Valve", ("Steam", "Valve Corporation"), &[]),
+            // Unrelated names sharing a prefix or a part
+            ("Logitech G HUB", ("Git", ""), &["logitechghub"]),
+            ("Foobar", ("Foobar Studio", "Acme"), &["foobar"]),
+        ];
+        for (name, (other, publisher), expected) in cases {
+            let names = sorted(usable_names(&app(name, ""), &[app(other, publisher)]));
+            assert_eq!(names, *expected, "{name:?} next to {other:?}");
+        }
+    }
+
+    #[test]
+    fn a_bare_display_version_is_recognized() {
+        let mut info = app("Foobar 24", "");
+        info.version = Some("24".into());
+        assert_eq!(sorted(usable_names(&info, &[])), ["foobar", "foobar24"]);
+    }
+
+    #[test]
+    fn publisher_names_drop_the_company_form() {
+        for (publisher, expected) in [
+            (
+                "Microsoft Corporation",
+                vec!["microsoft", "microsoftcorporation"],
+            ),
+            ("Acme Co., Ltd.", vec!["acme", "acmecoltd"]),
+            ("Valve", vec!["valve"]),
+            ("...", vec![]),
+        ] {
+            assert_eq!(sorted(publisher_names(publisher)), expected);
+        }
+    }
+
+    #[test]
+    fn similar_names_normalize_differently() {
+        for (a, b) in [("Notepad++", "Notepad"), ("C#", "C"), ("Git", "Logitech")] {
+            assert_ne!(normalize(a), normalize(b));
+        }
+        assert_eq!(normalize("Foo-Bar 2"), normalize("foo bar2"));
+    }
+}
