@@ -5,7 +5,7 @@ use crate::registry::expand_env;
 use std::io;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
 use windows::core::{HSTRING, PCWSTR};
 
@@ -105,6 +105,10 @@ pub fn start(launch: &Launch) -> AppResult<()> {
             Ok(())
         }
     }
+}
+
+pub fn is_elevated() -> bool {
+    unsafe { IsUserAnAdmin() }.as_bool()
 }
 
 pub fn restart_elevated() -> AppResult<()> {
