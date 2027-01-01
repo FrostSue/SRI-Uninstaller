@@ -2918,7 +2918,6 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tauri-plugin-log",
- "walkdir",
  "windows 0.60.0",
 ]
 
