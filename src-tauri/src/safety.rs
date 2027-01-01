@@ -1,7 +1,7 @@
 //! The only place that decides whether something may be deleted. It runs when leftovers are
 //! listed and again right before each delete. Anything uncertain is refused.
 
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, ErrorCode};
 use crate::launch::program_path;
 use crate::matching::{claimed_names, install_names, normalize, publisher_names, usable_names};
 use crate::registry::{Hive, expand_env};
@@ -340,8 +340,8 @@ pub struct Guard<'a> {
     folders: &'a ProtectedFolders,
     names: HashSet<String>,
     publishers: HashSet<String>,
-    /// The registered install folder, if it is safe to delete.
-    install: Vec<LocalPath>,
+    /// The real location of the registered install folder, if it is safe to delete.
+    install: Option<LocalPath>,
     other_names: HashSet<String>,
     other_folders: Vec<LocalPath>,
 }
@@ -354,7 +354,7 @@ impl<'a> Guard<'a> {
             folders,
             names: usable_names(removed, installed),
             publishers,
-            install: Vec::new(),
+            install: None,
             other_names: installed.iter().flat_map(claimed_names).collect(),
             other_folders: installed
                 .iter()
@@ -368,12 +368,16 @@ impl<'a> Guard<'a> {
                 .collect(),
         };
         let install = removed.install_location.as_deref().and_then(install_folder);
-        let mut forms = install.map(|path| path.forms()).unwrap_or_default();
+        let install = install.and_then(|path| match resolve_target(&path) {
+            Ok(real) => Some(real),
+            // Startup entries may still point into a folder that is already gone.
+            Err(e) if e.code == ErrorCode::NotFound => Some(path.real().unwrap_or(path)),
+            Err(_) => None,
+        });
         let names = install_names(removed, installed);
-        forms.retain(|path| {
+        guard.install = install.filter(|path| {
             names.contains(&normalize(path.leaf())) && guard.check_location(path).is_ok()
         });
-        guard.install = forms;
         guard
     }
 
@@ -385,8 +389,8 @@ impl<'a> Guard<'a> {
         !is_reserved_vendor(name) && self.publishers.contains(&normalize(name))
     }
 
-    pub fn install_folders(&self) -> &[LocalPath] {
-        &self.install
+    pub fn install_folder(&self) -> Option<&LocalPath> {
+        self.install.as_ref()
     }
 
     fn check_location(&self, path: &LocalPath) -> AppResult<()> {
@@ -415,7 +419,7 @@ impl<'a> Guard<'a> {
         let is_data = self.matches(path.leaf())
             && (parent.is_some_and(|p| roots.contains(&p))
                 || vendor_root.is_some_and(|p| roots.contains(&p)));
-        if !is_data && !self.install.contains(path) {
+        if !is_data && self.install.as_ref() != Some(path) {
             return Err(AppError::protected(format!(
                 "{path} is not known to belong to the removed program"
             )));
@@ -484,7 +488,7 @@ impl<'a> Guard<'a> {
             .unwrap_or_default();
         let inside =
             |roots: &[LocalPath]| programs.iter().any(|p| roots.iter().any(|r| r.contains(p)));
-        if inside(&self.other_folders) || !(self.matches(name) || inside(&self.install)) {
+        if inside(&self.other_folders) || !(self.matches(name) || inside(self.install.as_slice())) {
             return Err(refused());
         }
         Ok(())
@@ -562,7 +566,6 @@ pub mod testing {
 mod tests {
     use super::testing::known_folders;
     use super::*;
-    use crate::error::ErrorCode;
     use crate::matching::testing::app;
     use crate::testing::TempDir;
     use std::fs;
@@ -744,7 +747,7 @@ mod tests {
         ];
         for (install, installed, allowed) in cases {
             let guard = Guard::new(&folders, &at("Foobar", install), installed);
-            assert_eq!(!guard.install.is_empty(), *allowed, "{install}");
+            assert_eq!(guard.install.is_some(), *allowed, "{install}");
             if let Some(path) = LocalPath::parse(install) {
                 assert_eq!(guard.check_path(&path).is_ok(), *allowed, "{install}");
             }

@@ -137,9 +137,9 @@ pub fn scan(hives: &Hives, known: &KnownFolders, removed: &AppInfo) -> AppResult
 
 fn folder_candidates(guard: &Guard, folders: &ProtectedFolders) -> Vec<Target> {
     let mut found: Vec<Target> = guard
-        .install_folders()
-        .iter()
+        .install_folder()
         .cloned()
+        .into_iter()
         .map(Target::Folder)
         .collect();
     for root in &folders.data_roots {
@@ -584,19 +584,38 @@ mod tests {
         assert!(pc.hive.exists(Hive::Hkcu, "SOFTWARE\\Foobar\\Settings"));
     }
 
+    fn junction(link: PathBuf, target: &PathBuf) {
+        let status = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([&link, target])
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
+    fn an_install_folder_that_is_a_junction_is_not_followed() {
+        let pc = Pc::new();
+        let data = pc.folder("Data\\Foobar");
+        pc.folder("Program Files");
+        let link = pc.at("Program Files\\Foobar");
+        junction(link.clone(), &data);
+        let mut removed = app("Foobar", "");
+        removed.install_location = Some(link.display().to_string());
+        assert!(pc.scan(&removed).unwrap().is_empty());
+        let target = Target::Folder(LocalPath::parse(data.to_str().unwrap()).unwrap());
+        assert_eq!(code(pc.delete(&removed, &target)), ErrorCode::Protected);
+        assert!(data.join("data.txt").exists());
+    }
+
     #[test]
     fn a_junction_inside_a_leftover_is_unlinked_not_followed() {
         let pc = Pc::new();
         let removed = app("Foobar", "");
         let kept = pc.folder("Elsewhere");
         let data = pc.folder("ProgramData\\Foobar");
-        let status = std::process::Command::new("cmd")
-            .args(["/c", "mklink", "/J"])
-            .args([data.join("link"), kept.clone()])
-            .stdout(std::process::Stdio::null())
-            .status()
-            .unwrap();
-        assert!(status.success());
+        junction(data.join("link"), &kept);
         let target = pc.scan(&removed).unwrap().remove(0);
         pc.delete(&removed, &target).unwrap();
         assert!(!data.exists());
