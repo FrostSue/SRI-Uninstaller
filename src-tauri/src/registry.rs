@@ -3,8 +3,8 @@
 
 use std::io;
 use windows::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS,
-    ERROR_STOPPED_ON_SYMLINK, NTSTATUS, RtlNtStatusToDosError, WIN32_ERROR,
+    ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_KEY_DELETED, ERROR_MORE_DATA,
+    ERROR_NO_MORE_ITEMS, ERROR_STOPPED_ON_SYMLINK, NTSTATUS, RtlNtStatusToDosError, WIN32_ERROR,
 };
 use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows::Win32::System::Registry::*;
@@ -245,7 +245,15 @@ fn open_plain(root: HKEY, path: &str, access: REG_SAM_FLAGS) -> io::Result<Key> 
 pub fn descendants(root: HKEY, path: &str) -> io::Result<Vec<String>> {
     fn collect(key: &Key, names: &mut Vec<String>) -> io::Result<()> {
         for name in child_names(key)? {
-            collect(&open_plain(key.0, &name, KEY_READ)?, names)?;
+            // "Missing" means gone to the callers, but here it means the tree is not fully known.
+            let child = open_plain(key.0, &name, KEY_READ).map_err(|e| {
+                if is_missing(&e) {
+                    os_error(ERROR_KEY_DELETED)
+                } else {
+                    e
+                }
+            })?;
+            collect(&child, names)?;
             names.push(name);
         }
         Ok(())
