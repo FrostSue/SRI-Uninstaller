@@ -1,8 +1,8 @@
-﻿mod scanner;
+mod scanner;
 pub mod snapshot;
 
+use scanner::{AppInfo, scan_installed_apps};
 use serde::{Deserialize, Serialize};
-use scanner::{scan_installed_apps, AppInfo};
 use snapshot::{SnapshotState, SnapshotStatus};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -29,16 +29,21 @@ fn get_icon_data(icon_path: String) -> Option<String> {
         return None;
     }
     // Strip icon index suffix: "C:\path\app.exe,0" -> "C:\path\app.exe"
-    let path = icon_path.split(',').next()?.trim().trim_matches('"').to_string();
+    let path = icon_path
+        .split(',')
+        .next()?
+        .trim()
+        .trim_matches('"')
+        .to_string();
     if path.is_empty() {
         return None;
     }
 
     // .ico files: read bytes and return as x-icon data URL
     if path.to_lowercase().ends_with(".ico") {
-        return std::fs::read(&path).ok().map(|b| {
-            format!("data:image/x-icon;base64,{}", b64_encode(&b))
-        });
+        return std::fs::read(&path)
+            .ok()
+            .map(|b| format!("data:image/x-icon;base64,{}", b64_encode(&b)));
     }
 
     // .exe / .dll: GDI-based icon extraction on Windows
@@ -108,7 +113,8 @@ fn scan_leftovers(
     };
 
     let name_norm = normalize_key(&app_name);
-    let pub_norm = publisher.as_deref()
+    let pub_norm = publisher
+        .as_deref()
         .map(|p| normalize_key(p.trim()))
         .unwrap_or_default();
 
@@ -118,12 +124,30 @@ fn scan_leftovers(
 
         // ── 1. Known Uninstall entries ────────────────────────────────────────
         let uninstall_checks: Vec<(&str, HKEY, String)> = vec![
-            ("HKLM", HKEY_LOCAL_MACHINE,
-             format!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{}", app_id)),
-            ("HKLM", HKEY_LOCAL_MACHINE,
-             format!("SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{}", app_id)),
-            ("HKCU", HKEY_CURRENT_USER,
-             format!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{}", app_id)),
+            (
+                "HKLM",
+                HKEY_LOCAL_MACHINE,
+                format!(
+                    "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{}",
+                    app_id
+                ),
+            ),
+            (
+                "HKLM",
+                HKEY_LOCAL_MACHINE,
+                format!(
+                    "SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{}",
+                    app_id
+                ),
+            ),
+            (
+                "HKCU",
+                HKEY_CURRENT_USER,
+                format!(
+                    "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{}",
+                    app_id
+                ),
+            ),
         ];
         for (label, root, subkey) in &uninstall_checks {
             if reg_key_exists(*root, subkey) {
@@ -139,20 +163,29 @@ fn scan_leftovers(
 
         // ── 2. Enumerate SOFTWARE keys — match by name or publisher ───────────
         let sw_roots: &[(&str, HKEY, &[&str])] = &[
-            ("HKLM", HKEY_LOCAL_MACHINE, &["SOFTWARE", "SOFTWARE\\WOW6432Node"]),
-            ("HKCU", HKEY_CURRENT_USER,  &["SOFTWARE"]),
+            (
+                "HKLM",
+                HKEY_LOCAL_MACHINE,
+                &["SOFTWARE", "SOFTWARE\\WOW6432Node"],
+            ),
+            ("HKCU", HKEY_CURRENT_USER, &["SOFTWARE"]),
         ];
         for (label, root, bases) in sw_roots {
             for base in *bases {
                 for key_name in reg_enum_subkeys(*root, base) {
                     let kn = normalize_key(&key_name);
-                    if kn.len() < 3 { continue; }
-                    let matches = (name_norm.len() >= 3 && (kn == name_norm
+                    if kn.len() < 3 {
+                        continue;
+                    }
+                    let matches = (name_norm.len() >= 3
+                        && (kn == name_norm
                             || kn.starts_with(&name_norm)
                             || name_norm.starts_with(&kn)))
-                        || (!pub_norm.is_empty() && pub_norm.len() >= 3 && (kn == pub_norm
-                            || kn.starts_with(&pub_norm)
-                            || pub_norm.starts_with(&kn)));
+                        || (!pub_norm.is_empty()
+                            && pub_norm.len() >= 3
+                            && (kn == pub_norm
+                                || kn.starts_with(&pub_norm)
+                                || pub_norm.starts_with(&kn)));
                     if matches {
                         let subkey = format!("{}\\{}", base, key_name);
                         push(LeftoverItem {
@@ -169,15 +202,28 @@ fn scan_leftovers(
 
         // ── 3. Run / startup keys ─────────────────────────────────────────────
         let run_paths: &[(&str, HKEY, &str)] = &[
-            ("HKLM", HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run"),
-            ("HKLM", HKEY_LOCAL_MACHINE, "SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Run"),
-            ("HKCU", HKEY_CURRENT_USER,  "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run"),
+            (
+                "HKLM",
+                HKEY_LOCAL_MACHINE,
+                "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run",
+            ),
+            (
+                "HKLM",
+                HKEY_LOCAL_MACHINE,
+                "SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Run",
+            ),
+            (
+                "HKCU",
+                HKEY_CURRENT_USER,
+                "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run",
+            ),
         ];
         for (label, root, path) in run_paths {
             if let Some(vals) = reg_read_value_names(*root, path) {
                 for val_name in vals {
                     let vn = normalize_key(&val_name);
-                    if name_norm.len() >= 3 && (vn.contains(&name_norm) || name_norm.contains(&vn)) {
+                    if name_norm.len() >= 3 && (vn.contains(&name_norm) || name_norm.contains(&vn))
+                    {
                         push(LeftoverItem {
                             kind: "registry".into(),
                             path: format!("HKEY_{}\\{}\\{}", label, path, val_name),
@@ -193,11 +239,11 @@ fn scan_leftovers(
 
     // ── 4. Common filesystem locations ────────────────────────────────────────
     let dir_name = safe_dirname(&app_name);
-    let pub_dir  = publisher.as_deref().map(safe_dirname).unwrap_or_default();
+    let pub_dir = publisher.as_deref().map(safe_dirname).unwrap_or_default();
     let env_dirs = [
-        ("APPDATA",      "Application data (Roaming)"),
+        ("APPDATA", "Application data (Roaming)"),
         ("LOCALAPPDATA", "Application data (Local)"),
-        ("PROGRAMDATA",  "Application data (ProgramData)"),
+        ("PROGRAMDATA", "Application data (ProgramData)"),
     ];
     for (env, desc) in &env_dirs {
         if let Ok(base) = std::env::var(env) {
@@ -215,7 +261,7 @@ fn scan_leftovers(
             // Check <base>\PublisherName (folder) and <base>\PublisherName\AppName (nested)
             if !pub_dir.is_empty() && pub_dir != dir_name {
                 let pub_full = format!("{}\\{}", base, pub_dir);
-                let nested   = format!("{}\\{}", pub_full, dir_name);
+                let nested = format!("{}\\{}", pub_full, dir_name);
                 // Prefer the specific nested path; fall back to publisher folder only if nested absent
                 if std::path::Path::new(&nested).exists() {
                     push(LeftoverItem {
@@ -259,21 +305,28 @@ fn scan_leftovers(
 
 /// Deletes a single leftover item (registry key tree or folder).
 #[tauri::command]
-fn delete_leftover(kind: String, reg_root: String, reg_subkey: String, path: String) -> Result<(), String> {
+fn delete_leftover(
+    kind: String,
+    reg_root: String,
+    reg_subkey: String,
+    path: String,
+) -> Result<(), String> {
     match kind.as_str() {
         "registry" => {
             #[cfg(windows)]
             {
-                delete_registry_key_tree(&reg_root, &reg_subkey)
-                    .map_err(|e| format!("{e}\n\nNote: Deleting HKLM keys requires running as Administrator."))
+                delete_registry_key_tree(&reg_root, &reg_subkey).map_err(|e| {
+                    format!("{e}\n\nNote: Deleting HKLM keys requires running as Administrator.")
+                })
             }
             #[cfg(not(windows))]
             Err("Registry operations not supported on this platform".into())
         }
         "folder" => std::fs::remove_dir_all(&path)
             .map_err(|e| format!("Failed to delete folder '{path}': {e}")),
-        "file" => std::fs::remove_file(&path)
-            .map_err(|e| format!("Failed to delete file '{path}': {e}")),
+        "file" => {
+            std::fs::remove_file(&path).map_err(|e| format!("Failed to delete file '{path}': {e}"))
+        }
         _ => Err(format!("Unknown leftover type: {kind}")),
     }
 }
@@ -327,38 +380,65 @@ fn b64_encode(data: &[u8]) -> String {
         let n = (b0 << 16) | (b1 << 8) | b2;
         out.push(T[((n >> 18) & 63) as usize] as char);
         out.push(T[((n >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 { T[((n >> 6) & 63) as usize] as char } else { '=' });
-        out.push(if chunk.len() > 2 { T[(n & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 1 {
+            T[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            T[(n & 63) as usize] as char
+        } else {
+            '='
+        });
     }
     out
 }
 
 #[cfg(windows)]
 fn shell_open_url(url: &str) -> Result<(), String> {
-    use windows::core::PCWSTR;
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
+    use windows::core::PCWSTR;
 
     let url_wide: Vec<u16> = url.encode_utf16().chain([0u16]).collect();
     let verb: Vec<u16> = "open\0".encode_utf16().collect();
     unsafe {
-        ShellExecuteW(None, PCWSTR(verb.as_ptr()), PCWSTR(url_wide.as_ptr()), None, None, SW_SHOW);
+        ShellExecuteW(
+            None,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(url_wide.as_ptr()),
+            None,
+            None,
+            SW_SHOW,
+        );
     }
     Ok(())
 }
 
 /// Enumerates immediate child key names under a registry path.
 #[cfg(windows)]
-pub(crate) fn reg_enum_subkeys(root: windows::Win32::System::Registry::HKEY, path: &str) -> Vec<String> {
+pub(crate) fn reg_enum_subkeys(
+    root: windows::Win32::System::Registry::HKEY,
+    path: &str,
+) -> Vec<String> {
     use windows::Win32::System::Registry::*;
     use windows::core::{PCWSTR, PWSTR};
 
     let path_wide: Vec<u16> = path.encode_utf16().chain([0u16]).collect();
     let mut hkey = HKEY::default();
     let ok = unsafe {
-        RegOpenKeyExW(root, PCWSTR(path_wide.as_ptr()), Some(0), KEY_READ, &mut hkey).is_ok()
+        RegOpenKeyExW(
+            root,
+            PCWSTR(path_wide.as_ptr()),
+            Some(0),
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_ok()
     };
-    if !ok { return vec![]; }
+    if !ok {
+        return vec![];
+    }
 
     let mut names = Vec::new();
     let mut index = 0u32;
@@ -366,32 +446,60 @@ pub(crate) fn reg_enum_subkeys(root: windows::Win32::System::Registry::HKEY, pat
         let mut buf = vec![0u16; 512];
         let mut len = buf.len() as u32;
         let rc = unsafe {
-            RegEnumKeyExW(hkey, index, Some(PWSTR(buf.as_mut_ptr())), &mut len, None, None, None, None)
+            RegEnumKeyExW(
+                hkey,
+                index,
+                Some(PWSTR(buf.as_mut_ptr())),
+                &mut len,
+                None,
+                None,
+                None,
+                None,
+            )
         };
-        if rc.0 != 0 { break; }
+        if rc.0 != 0 {
+            break;
+        }
         names.push(String::from_utf16_lossy(&buf[..len as usize]).to_string());
         index += 1;
     }
-    unsafe { let _ = RegCloseKey(hkey); }
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
     names
 }
 
 fn normalize_key(s: &str) -> String {
-    s.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect()
+    s.to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect()
 }
 
 /// Enumerates value names (not data) under a registry key.
 #[cfg(windows)]
-pub(crate) fn reg_read_value_names(root: windows::Win32::System::Registry::HKEY, path: &str) -> Option<Vec<String>> {
+pub(crate) fn reg_read_value_names(
+    root: windows::Win32::System::Registry::HKEY,
+    path: &str,
+) -> Option<Vec<String>> {
     use windows::Win32::System::Registry::*;
     use windows::core::{PCWSTR, PWSTR};
 
     let path_wide: Vec<u16> = path.encode_utf16().chain([0u16]).collect();
     let mut hkey = HKEY::default();
     let ok = unsafe {
-        RegOpenKeyExW(root, PCWSTR(path_wide.as_ptr()), Some(0), KEY_READ, &mut hkey).is_ok()
+        RegOpenKeyExW(
+            root,
+            PCWSTR(path_wide.as_ptr()),
+            Some(0),
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_ok()
     };
-    if !ok { return None; }
+    if !ok {
+        return None;
+    }
 
     let mut names = Vec::new();
     let mut index = 0u32;
@@ -399,13 +507,26 @@ pub(crate) fn reg_read_value_names(root: windows::Win32::System::Registry::HKEY,
         let mut buf = vec![0u16; 512];
         let mut len = buf.len() as u32;
         let rc = unsafe {
-            RegEnumValueW(hkey, index, Some(PWSTR(buf.as_mut_ptr())), &mut len, None, None, None, None)
+            RegEnumValueW(
+                hkey,
+                index,
+                Some(PWSTR(buf.as_mut_ptr())),
+                &mut len,
+                None,
+                None,
+                None,
+                None,
+            )
         };
-        if rc.0 != 0 { break; }
+        if rc.0 != 0 {
+            break;
+        }
         names.push(String::from_utf16_lossy(&buf[..len as usize]).to_string());
         index += 1;
     }
-    unsafe { let _ = RegCloseKey(hkey); }
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
     Some(names)
 }
 
@@ -425,10 +546,19 @@ fn reg_key_exists(root: windows::Win32::System::Registry::HKEY, subkey: &str) ->
     let path_wide: Vec<u16> = subkey.encode_utf16().chain([0u16]).collect();
     let mut hkey = HKEY::default();
     let ok = unsafe {
-        RegOpenKeyExW(root, PCWSTR(path_wide.as_ptr()), Some(0), KEY_READ, &mut hkey).is_ok()
+        RegOpenKeyExW(
+            root,
+            PCWSTR(path_wide.as_ptr()),
+            Some(0),
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_ok()
     };
     if ok {
-        unsafe { let _ = RegCloseKey(hkey); }
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
     }
     ok
 }
@@ -453,14 +583,13 @@ fn delete_registry_key_tree(root: &str, subkey: &str) -> Result<(), String> {
 #[allow(unsafe_op_in_unsafe_fn)]
 unsafe fn extract_icon_gdi(path: &str) -> Option<String> {
     use std::mem;
-    use windows::core::PCWSTR;
     use windows::Win32::Graphics::Gdi::{
-        CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
-        GetDC, ReleaseDC, SelectObject, GetDIBits,
-        BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, HGDIOBJ, RGBQUAD,
+        BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleBitmap, CreateCompatibleDC, DIB_RGB_COLORS,
+        DeleteDC, DeleteObject, GetDC, GetDIBits, HGDIOBJ, RGBQUAD, ReleaseDC, SelectObject,
     };
-    use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON};
-    use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, DrawIconEx, DI_NORMAL};
+    use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON, SHGetFileInfoW};
+    use windows::Win32::UI::WindowsAndMessaging::{DI_NORMAL, DestroyIcon, DrawIconEx};
+    use windows::core::PCWSTR;
 
     let wide: Vec<u16> = path.encode_utf16().chain([0u16]).collect();
     let size: i32 = 24;
@@ -584,9 +713,9 @@ fn diff_snapshot(
 fn restart_as_admin(app: tauri::AppHandle) -> Result<(), String> {
     #[cfg(windows)]
     {
-        use windows::core::HSTRING;
         use windows::Win32::UI::Shell::ShellExecuteW;
         use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
+        use windows::core::HSTRING;
 
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let exe_str = exe.to_str().ok_or("Invalid exe path")?;
