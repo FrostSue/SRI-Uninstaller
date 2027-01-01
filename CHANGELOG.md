@@ -12,12 +12,16 @@ This version fixes leftover cleanup that could delete data of other programs. Do
 - Programs that share a registry key name in different places are listed and removed separately.
 - Uninstall commands with spaces in the path are resolved to an existing program instead of being cut at the first space.
 - SRI closes for an administrator restart only if the elevated start succeeded.
+- Silent Uninstall works for programs that registered only a quiet command.
 
 ### Changed
 
 - A program is shown as removed only after its Uninstall key is gone. Until then it stays in the list and cannot be scanned for leftovers.
 - Every delete shows the exact paths and asks for confirmation. Deletion is still permanent.
 - Every safety rule is checked again right before each delete. Protected Windows folders, other installed programs and links are refused.
+- Data that another edition, a companion program or any other installed program may still use is left alone. This covers names such as "Cursor (User)", the shared `SOFTWARE\Python` key, and folders or keys that contain data of an installed program.
+- A registry key with a link anywhere inside is refused, and an install folder that is a junction is not followed.
+- If an uninstaller needs administrator rights, SRI offers to restart as administrator.
 - Deleted and failed items are reported separately, with a reason for each failure.
 - Cleanup is stricter and finds fewer items than before. Anything uncertain is left out.
 - The window may load only its own files.
