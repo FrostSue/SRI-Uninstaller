@@ -159,9 +159,9 @@ async function selectApp(app: AppInfo) {
 }
 
 async function doUninstall(quiet: boolean) {
-  if (!selected.value?.uninstall_string) return
   const app = selected.value
-  const silent = quiet && !!app.quiet_uninstall_string
+  const silent = quiet && !!app?.quiet_uninstall_string
+  if (!app || !(silent || app.uninstall_string)) return
   const label = silent ? 'Silent uninstall' : 'Uninstall'
   let message = silent
     ? 'The uninstaller will run silently in the background.'
@@ -343,7 +343,9 @@ onMounted(loadApps)
             </div>
 
             <p v-if="!selected.uninstall_string" class="no-uninstall">
-              No uninstall command found in registry.
+              {{ selected.quiet_uninstall_string
+                ? 'This program registered only a silent uninstall command.'
+                : 'No uninstall command found in registry.' }}
             </p>
           </div>
         </div>
