@@ -72,6 +72,12 @@ pub fn run_uninstall(
     )?)
 }
 
+/// Succeeds only when the Uninstall key of this program is gone.
+#[tauri::command]
+pub async fn check_removed(source: AppSource, id: String) -> AppResult<()> {
+    in_background(move || leftovers::ensure_removed(&Hives::live(), &AppKey { source, id })).await
+}
+
 #[tauri::command]
 pub async fn scan_leftovers(
     session: State<'_, Session>,
@@ -97,6 +103,11 @@ pub async fn delete_leftover(session: State<'_, Session>, item_id: u64) -> AppRe
     let (app, target) = session.item(item_id)?;
     in_background(move || leftovers::delete(&Hives::live(), &KnownFolders::live()?, &app, &target))
         .await
+}
+
+#[tauri::command]
+pub fn is_elevated() -> bool {
+    launch::is_elevated()
 }
 
 #[tauri::command]
