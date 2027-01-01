@@ -5,106 +5,126 @@
 ![Vue](https://img.shields.io/badge/Vue-3.x-4FC08D?style=flat&logo=vue.js&logoColor=white)
 ![Windows](https://img.shields.io/badge/Windows-10%2F11-0078D4?style=flat&logo=windows&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-green?style=flat)
-![Release](https://img.shields.io/badge/Release-v0.1.0%20tested-brightgreen?style=flat)
 
-A fast, offline Windows uninstaller with deep leftover detection. SRI Uninstaller scans the registry and filesystem after uninstallation, finds exactly what was left behind, and lets you delete it — no guesswork, no rule databases.
+An open source Windows uninstaller that runs a program's own uninstaller, then looks for the folders, files and registry entries it left behind.
 
----
+> [!WARNING]
+> **Do not use the leftover cleanup in v0.1.0.** It can delete startup entries and registry keys of other programs. Use 0.1.1 or later, or build from source. See the [changelog](CHANGELOG.md).
 
-## Why SRI?
-
-| | Revo Uninstaller | BCUninstaller | **SRI Uninstaller** |
-|---|---|---|---|
-| Open source | ✗ | ✓ | ✓ |
-| Offline / no server | ✓ | ✓ | ✓ |
-| Leftover detection | Rule-based (guesses) | Rule-based (guesses) | **Deep scan (finds real leftovers)** |
-| Startup time | Fast | Slow (.NET) | **Instant (native)** |
-| RAM usage (idle) | ~60 MB | ~120 MB | **~8 MB** |
-| Binary size | ~15 MB | ~40 MB | **~6 MB** |
+> [!IMPORTANT]
+> **Deletion is permanent for now.** Leftovers do not go to the Recycle Bin and there is no undo. Read the listed paths before you confirm.
 
 ---
 
 ## Features
 
-- **Registry scanner** — reads all installed apps from HKLM (x64 + x86) and HKCU
-- **Uninstall engine** — runs EXE and silent uninstallers; detects silent flags automatically where possible
-- **Deep leftover scanner** — enumerates every SOFTWARE subkey under HKLM/HKCU, checks Run keys, AppData, ProgramData, and the app's install folder
-- **Checkbox-based cleanup** — select individual or all leftover entries, then delete in one click
-- **Admin-aware deletion** — detects access denied errors and offers to restart elevated via UAC runas
-- **Custom in-app dialogs** — no browser-style "localhost says…" popups; all confirmations use native-looking in-app modals
-- **Fully offline** — no telemetry, no cloud, no rule updates
+- **Program list** from the machine-wide (64-bit and 32-bit) and current user Uninstall keys, with search, sorting and a separate tab for system components
+- **Uninstall** with the command the program registered. Silent uninstall is offered only if the program registered a quiet command
+- **Removal check**: a program counts as removed only after its Uninstall key is gone. Until then, leftovers cannot be scanned
+- **Leftover scan** of:
+  - the program's install folder
+  - AppData (Roaming, Local, LocalLow) and ProgramData, directly or inside the publisher's folder
+  - keys directly under `SOFTWARE` and `SOFTWARE\WOW6432Node`, or inside the publisher's key
+  - startup entries in the `Run` keys
+- **Strict matching** on whole names. Short, generic or shared names are skipped, so some leftovers will not be found
+- **Protected locations**: Windows folders, personal folders, shared vendor keys and folders of other installed programs are refused when scanning and again right before each delete
+- **Confirmation** with the exact paths before every delete, and a reason for each item that could not be deleted
+- **No telemetry**, account or cloud service
 
----
+### Current limits
 
-## Tech Stack
-
-- **Backend:** Rust 2024 edition, Tauri 2, `windows-rs 0.60`
-- **Frontend:** Vue 3, TypeScript, Vite
-- **Target:** Windows 10 / 11 x64
+- Items that need administrator rights can only be deleted when SRI runs as administrator. Restarting it as administrator loses the current leftover list, so start it that way if you expect machine-wide leftovers.
+- Uninstallers that need administrator rights cannot be started unless SRI runs as administrator.
+- Some MSI programs register a command that opens repair or change options instead of uninstalling.
+- Services, scheduled tasks, shortcuts and file associations are not scanned.
+- Microsoft Store apps are not listed.
 
 ---
 
 ## Installation
 
-### Download (pre-built)
+### Download
 
-Grab the latest installer from the [Releases](https://github.com/FrostSue/SRI-Uninstaller/releases) page.  
-Both NSIS (`.exe`) and MSI (`.msi`) installers are provided, built and tested on Windows 11 x64.
+Installers are published on the [Releases](https://github.com/FrostSue/SRI-Uninstaller/releases) page. Choose 0.1.1 or later. If it is not there yet, build from source.
 
 ### Build from source
 
-**Prerequisites:**
-- [Rust](https://rustup.rs/) stable 1.92+
-- [Node.js](https://nodejs.org/) 20+
-- [WebView2](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) (pre-installed on Windows 11; download for Windows 10)
+You need:
+
+- Windows 10 or 11, x64
+- [Microsoft C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with the "Desktop development with C++" workload
+- [Rust](https://rustup.rs/) 1.92 or newer, with the MSVC toolchain
+- [Node.js](https://nodejs.org/) 20 or newer
+- [WebView2](https://developer.microsoft.com/en-us/microsoft-edge/webview2/), which Windows 11 already includes
+
+The Tauri CLI is installed by `npm ci`.
 
 ```powershell
 git clone https://github.com/FrostSue/SRI-Uninstaller.git
 cd SRI-Uninstaller
-npm install
-cargo tauri build
+npm ci
+npm run tauri build
 ```
 
-Installers output to `src-tauri/target/release/bundle/`.
-
-### Development
-
-```powershell
-npm install
-cargo tauri dev
-```
+The app is written to `src-tauri/target/release/`, and the NSIS and MSI installers to `src-tauri/target/release/bundle/`.
 
 ---
 
-## Release testing
+## Usage
 
-v0.1.0 was built as a release binary (`cargo tauri build`) and manually tested on **Windows 11 24H2 x64**:
+1. Select a program and choose **Uninstall**, or **Silent Uninstall** if it is offered.
+2. Finish the program's own uninstaller, then choose **Check again**.
+3. Once the program is shown as removed, choose **Scan for leftovers**.
+4. Select what you want to delete, read the paths in the confirmation and confirm.
 
-| Test | Result |
+---
+
+## Development
+
+```powershell
+npm ci
+npm run tauri dev
+```
+
+Build the window once before running the Rust checks, because the Rust build embeds it:
+
+```powershell
+npm run build
+cd src-tauri
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+The tests use only temporary folders and private registry files. They do not change your programs or your registry. CI runs the same checks on every pull request and every push to `main`.
+
+### Structure
+
+| Path | Contents |
 |---|---|
-| App launches, registry list loads | ✓ |
-| Uninstall (EXE silent + normal) | ✓ |
-| Leftover scanner finds registry / filesystem items | ✓ |
-| Checkbox select all / deselect all | ✓ |
-| Delete selected leftovers | ✓ |
-| Access-denied triggers admin restart prompt | ✓ |
-| No "localhost says" native dialogs | ✓ |
-| NSIS installer produced and runs | ✓ |
+| `ui/src` | Vue 3 and TypeScript window |
+| `src-tauri/src/commands.rs` | Commands the window may call |
+| `src-tauri/src/scanner.rs` | Installed program list |
+| `src-tauri/src/launch.rs` | Uninstall command parsing and start |
+| `src-tauri/src/matching.rs` | Which names belong to a program |
+| `src-tauri/src/safety.rs` | Decides what may be deleted |
+| `src-tauri/src/leftovers.rs` | Leftover scan and deletion |
+| `src-tauri/src/registry.rs` | Registry access |
+| `src-tauri/src/session.rs` | Latest scan and its item ids |
+| `src-tauri/src/icons.rs` | Program icons |
 
 ---
 
 ## Roadmap
 
-- [x] Registry scanner (HKLM x64/x86 + HKCU)
-- [x] Uninstall engine (EXE silent / normal)
-- [x] Deep leftover scanner (registry + filesystem)
-- [x] Checkbox-based leftover cleanup
-- [x] Admin-aware deletion with UAC restart
-- [ ] Snapshot engine (before/after comparison, being redesigned)
-- [ ] MSI / MSIX uninstaller support
-- [ ] Startup manager
+- [ ] Undo through a quarantine instead of permanent deletion
+- [ ] Verified uninstall with UAC and MSI support
+- [ ] Elevated cleanup without restarting the app
+- [ ] Evidence for each leftover: why it was matched
+- [ ] Microsoft Store apps
 - [ ] Batch uninstall
-- [ ] CLI interface
+- [ ] Startup manager
+- [ ] Command line interface
 
 ---
 
